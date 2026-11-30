@@ -1,16 +1,18 @@
 import 'package:flutter/material.dart';
 
 import '../../models/food_item.dart';
+import '../../services/api_client.dart';
 import '../../state/app_state.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_spacing.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/editorial_card.dart';
+import '../../widgets/food_artwork.dart';
 import '../../widgets/info_callout.dart';
 import '../../widgets/section_header.dart';
 import '../../widgets/titik_text_field.dart';
 
-/// Screen 6: Create or edit a tracked food item in personal inventory.
+/// Screen 6: Create or edit a tracked food item aligned with `FoodItemForm` & `FoodItemSerializer`.
 class TambahMakananScreen extends StatefulWidget {
   const TambahMakananScreen({
     super.key,
@@ -26,34 +28,90 @@ class TambahMakananScreen extends StatefulWidget {
 class _TambahMakananScreenState extends State<TambahMakananScreen> {
   final GlobalKey<FormState> _formKey = GlobalKey<FormState>();
   late final TextEditingController _nameController;
+  late final TextEditingController _imageUrlController;
   late final TextEditingController _notesController;
 
   late FoodCategory _category;
   late DateTime _purchasedAt;
-  DateTime? _expiresAt;
+  late DateTime _expiresAt;
   late bool _isEstimated;
 
+  bool _isSubmitting = false;
+  String? _submitError;
+  String? _dateRangeError;
+  Map<String, String> _serverFieldErrors = const <String, String>{};
+
   bool get _isEditing => widget.initialItem != null;
+
+  DateTime get _today {
+    final now = DateTime.now();
+    return DateTime(now.year, now.month, now.day);
+  }
 
   @override
   void initState() {
     super.initState();
     final initial = widget.initialItem;
-    final now = DateTime.now();
+    final today = _today;
     _nameController = TextEditingController(text: initial?.name ?? '');
+    _imageUrlController = TextEditingController(text: initial?.imageUrl ?? '');
     _notesController = TextEditingController(text: initial?.notes ?? '');
-    _category = initial?.category ?? FoodCategory.sayuran;
-    _purchasedAt =
-        initial?.purchasedAt ?? DateTime(now.year, now.month, now.day);
-    _expiresAt = initial?.expiresAt;
+    _category = initial?.category ?? FoodCategory.vegetable;
+    _purchasedAt = initial != null
+        ? DateTime(
+            initial.purchasedAt.year,
+            initial.purchasedAt.month,
+            initial.purchasedAt.day,
+          )
+        : today;
+    _expiresAt = initial != null
+        ? DateTime(
+            initial.expiresAt.year,
+            initial.expiresAt.month,
+            initial.expiresAt.day,
+          )
+        : today;
     _isEstimated = initial?.isEstimated ?? false;
   }
 
   @override
   void dispose() {
     _nameController.dispose();
+    _imageUrlController.dispose();
     _notesController.dispose();
     super.dispose();
+  }
+
+  String _stripTags(String input) {
+    return input.replaceAll(RegExp(r'<[^>]*>'), '').trim();
+  }
+
+  bool _isValidHttpUrl(String raw) {
+    final trimmed = raw.trim();
+    if (trimmed.isEmpty) return true;
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null) return false;
+    final scheme = uri.scheme.toLowerCase();
+    return (scheme == 'http' || scheme == 'https') && uri.host.isNotEmpty;
+  }
+
+  bool _isDriveLink(String raw) {
+    final uri = Uri.tryParse(raw.trim());
+    return uri != null && uri.host.toLowerCase() == 'drive.google.com';
+  }
+
+  bool _validateDateRange() {
+    if (_expiresAt.isBefore(_purchasedAt)) {
+      setState(() {
+        _dateRangeError =
+            'Tanggal kedaluwarsa harus sama dengan atau setelah tanggal beli.';
+      });
+      return false;
+    }
+    if (_dateRangeError != null) {
+      setState(() => _dateRangeError = null);
+    }
+    return true;
   }
 
   Future<void> _pickPurchasedDate() async {
@@ -64,80 +122,140 @@ class _TambahMakananScreenState extends State<TambahMakananScreen> {
       lastDate: DateTime(2035),
       helpText: 'Pilih tanggal beli',
     );
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     setState(() {
       _purchasedAt = DateTime(picked.year, picked.month, picked.day);
+      _serverFieldErrors = const <String, String>{};
     });
+    _validateDateRange();
+  }
+
+  void _setPurchasedToday() {
+    setState(() {
+      _purchasedAt = _today;
+      _serverFieldErrors = const <String, String>{};
+    });
+    _validateDateRange();
   }
 
   Future<void> _pickExpiryDate() async {
-    final now = DateTime.now();
-    final initialDate =
-        _expiresAt ?? DateTime(now.year, now.month, now.day).add(const Duration(days: 3));
     final picked = await showDatePicker(
       context: context,
-      initialDate: initialDate,
+      initialDate: _expiresAt,
       firstDate: DateTime(2020),
       lastDate: DateTime(2035),
       helpText: 'Pilih tanggal kedaluwarsa',
     );
-    if (picked == null) return;
+    if (picked == null || !mounted) return;
     setState(() {
       _expiresAt = DateTime(picked.year, picked.month, picked.day);
       _isEstimated = false;
+      _serverFieldErrors = const <String, String>{};
     });
+    _validateDateRange();
   }
 
   void _applyExpiryPreset(int daysFromToday) {
-    final now = DateTime.now();
-    final today = DateTime(now.year, now.month, now.day);
     setState(() {
-      _expiresAt = today.add(Duration(days: daysFromToday));
-      _isEstimated = true;
+      _expiresAt = _today.add(Duration(days: daysFromToday));
+      _isEstimated = daysFromToday > 0;
+      _serverFieldErrors = const <String, String>{};
     });
+    _validateDateRange();
   }
 
-  void _clearExpiryDate() {
+  Future<void> _submit() async {
+    if (_isSubmitting) return;
     setState(() {
-      _expiresAt = null;
-      _isEstimated = false;
+      _submitError = null;
+      _serverFieldErrors = const <String, String>{};
     });
-  }
 
-  void _submit() {
-    if (!(_formKey.currentState?.validate() ?? false)) return;
-    final state = AppStateScope.read(context);
-    final trimmedName = _nameController.text.trim();
-    final trimmedNotes = _notesController.text.trim();
+    final formValid = _formKey.currentState?.validate() ?? false;
+    final dateValid = _validateDateRange();
+    if (!formValid || !dateValid) return;
 
-    if (_isEditing) {
-      final updated = widget.initialItem!.copyWith(
-        name: trimmedName,
-        category: _category,
-        purchasedAt: _purchasedAt,
-        expiresAt: _expiresAt,
-        clearExpiresAt: _expiresAt == null,
-        isEstimated: _isEstimated,
-        notes: trimmedNotes,
-      );
-      state.updateFood(updated);
-    } else {
-      state.addFood(
-        name: trimmedName,
-        category: _category,
-        purchasedAt: _purchasedAt,
-        expiresAt: _expiresAt,
-        isEstimated: _isEstimated,
-        notes: trimmedNotes,
-      );
+    final cleanedName = _stripTags(_nameController.text);
+    final cleanedImageUrl = _imageUrlController.text.trim();
+    final cleanedNotes = _notesController.text.trim();
+
+    if (cleanedName.isEmpty) {
+      setState(() {
+        _serverFieldErrors = const <String, String>{
+          'name': 'Nama makanan tidak boleh kosong.',
+        };
+      });
+      return;
     }
 
-    Navigator.of(context).pop(true);
+    setState(() => _isSubmitting = true);
+    final state = AppStateScope.read(context);
+
+    try {
+      if (_isEditing) {
+        final updated = widget.initialItem!.copyWith(
+          name: cleanedName,
+          category: _category,
+          purchasedAt: _purchasedAt,
+          expiresAt: _expiresAt,
+          imageUrl: cleanedImageUrl,
+          notes: cleanedNotes,
+          isEstimated: _isEstimated,
+        );
+        await state.updateFood(updated);
+      } else {
+        await state.addFood(
+          name: cleanedName,
+          category: _category,
+          purchasedAt: _purchasedAt,
+          expiresAt: _expiresAt,
+          imageUrl: cleanedImageUrl,
+          notes: cleanedNotes,
+          isEstimated: _isEstimated,
+        );
+      }
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } on ApiException catch (err) {
+      if (!mounted) return;
+      final mappedErrors = <String, String>{};
+      for (final entry in err.fieldErrors.entries) {
+        if (entry.value.isNotEmpty) {
+          mappedErrors[entry.key] = entry.value.first;
+        }
+      }
+      setState(() {
+        _serverFieldErrors = mappedErrors;
+        _dateRangeError = mappedErrors['expiration_date'] ?? _dateRangeError;
+        _submitError = err.message;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _submitError = 'Gagal menyimpan makanan. Silakan coba lagi.';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _isSubmitting = false);
+      }
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final canPop = Navigator.of(context).canPop();
+    final today = _today;
+    final wasExpired = _isEditing && widget.initialItem!.isExpired;
+    final becomesExpired = _expiresAt.isBefore(today);
+    final showExpiredCloseOfferNote =
+        _isEditing && (wasExpired || becomesExpired);
+
+    final rawImageUrl = _imageUrlController.text.trim();
+    final normalizedPreviewUrl = normalizePhotoUrl(rawImageUrl);
+    final showDriveNote =
+        rawImageUrl.isNotEmpty &&
+        normalizedPreviewUrl != null &&
+        _isDriveLink(rawImageUrl);
 
     return Scaffold(
       backgroundColor: AppColors.canvas,
@@ -152,9 +270,53 @@ class _TambahMakananScreenState extends State<TambahMakananScreen> {
               SectionHeader(
                 title: _isEditing ? 'Edit Makanan' : 'Tambah Makanan',
                 subtitle:
-                    'Catat informasi dasar. Tanggal kedaluwarsa dapat dibiarkan kosong.',
+                    'Catat bahan makananmu dengan kategori, tanggal kedaluwarsa, dan foto opsional.',
               ),
               const SizedBox(height: AppSpacing.lg),
+              if (showExpiredCloseOfferNote) ...<Widget>[
+                const InfoCallout(
+                  title: 'Penawaran Aktif Akan Ditutup Otomatis',
+                  body:
+                      'Makanan ini sudah atau akan berstatus kedaluwarsa. Saat perubahan disimpan, semua penawaran aktif pada Papan Berbagi akan ditutup otomatis.',
+                  icon: Icons.warning_amber_rounded,
+                  tone: InfoCalloutTone.warning,
+                ),
+                const SizedBox(height: AppSpacing.lg),
+              ],
+              if (_submitError != null) ...<Widget>[
+                Container(
+                  padding: const EdgeInsets.all(AppSpacing.md),
+                  decoration: BoxDecoration(
+                    color: AppColors.dangerBg,
+                    borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
+                    border: Border.all(
+                      color: AppColors.dangerFg.withValues(alpha: 0.35),
+                    ),
+                  ),
+                  child: Row(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: <Widget>[
+                      const Icon(
+                        Icons.error_outline_rounded,
+                        size: 18,
+                        color: AppColors.dangerFg,
+                      ),
+                      const SizedBox(width: AppSpacing.sm),
+                      Expanded(
+                        child: Text(
+                          _submitError!,
+                          style: AppTheme.bodyStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: AppColors.dangerFg,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: AppSpacing.lg),
+              ],
               EditorialCard(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
@@ -163,10 +325,24 @@ class _TambahMakananScreenState extends State<TambahMakananScreen> {
                       label: 'Nama makanan',
                       controller: _nameController,
                       hintText: 'Contoh: Bayam segar',
+                      errorText: _serverFieldErrors['name'],
                       textInputAction: TextInputAction.next,
+                      onChanged: (_) {
+                        if (_serverFieldErrors.containsKey('name')) {
+                          setState(() {
+                            _serverFieldErrors = Map<String, String>.from(
+                              _serverFieldErrors,
+                            )..remove('name');
+                          });
+                        }
+                      },
                       validator: (value) {
-                        if (value == null || value.trim().isEmpty) {
+                        final cleaned = _stripTags(value ?? '');
+                        if (cleaned.isEmpty) {
                           return 'Nama makanan tidak boleh kosong.';
+                        }
+                        if (cleaned.length > 150) {
+                          return 'Nama makanan maksimal 150 karakter.';
                         }
                         return null;
                       },
@@ -223,40 +399,109 @@ class _TambahMakananScreenState extends State<TambahMakananScreen> {
                       icon: Icons.calendar_today_outlined,
                       onTap: _pickPurchasedDate,
                     ),
-                    const SizedBox(height: AppSpacing.lg),
-                    _DatePickerField(
-                      label: 'Tanggal kedaluwarsa (opsional)',
-                      valueText: _expiresAt != null
-                          ? '${formatIndonesianDate(_expiresAt!)}${_isEstimated ? ' · perkiraan' : ''}'
-                          : 'Belum ditentukan',
-                      isPlaceholder: _expiresAt == null,
-                      icon: Icons.event_available_outlined,
-                      onTap: _pickExpiryDate,
-                    ),
                     const SizedBox(height: AppSpacing.sm),
                     Wrap(
                       spacing: AppSpacing.sm,
                       runSpacing: AppSpacing.sm,
                       children: <Widget>[
                         _PresetDateChip(
-                          label: '+2 hari',
-                          onTap: () => _applyExpiryPreset(2),
+                          label: 'Hari ini',
+                          onTap: _setPurchasedToday,
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: AppSpacing.lg),
+                    _DatePickerField(
+                      label: 'Tanggal kedaluwarsa',
+                      valueText:
+                          '${formatIndonesianDate(_expiresAt)}${_isEstimated ? ' · perkiraan' : ''}',
+                      icon: Icons.event_available_outlined,
+                      hasError: _dateRangeError != null,
+                      onTap: _pickExpiryDate,
+                    ),
+                    if (_dateRangeError != null) ...<Widget>[
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        _dateRangeError!,
+                        style: AppTheme.bodyStyle(
+                          fontSize: 12,
+                          color: AppColors.dangerFg,
+                        ),
+                      ),
+                    ],
+                    const SizedBox(height: AppSpacing.sm),
+                    Wrap(
+                      spacing: AppSpacing.sm,
+                      runSpacing: AppSpacing.sm,
+                      children: <Widget>[
+                        _PresetDateChip(
+                          label: 'Hari ini',
+                          onTap: () => _applyExpiryPreset(0),
                         ),
                         _PresetDateChip(
-                          label: '+5 hari',
-                          onTap: () => _applyExpiryPreset(5),
+                          label: '+3 hari',
+                          onTap: () => _applyExpiryPreset(3),
                         ),
                         _PresetDateChip(
                           label: '+7 hari',
                           onTap: () => _applyExpiryPreset(7),
                         ),
-                        _PresetDateChip(
-                          label: 'Kosongkan',
-                          isNeutral: true,
-                          onTap: _clearExpiryDate,
-                        ),
                       ],
                     ),
+                    const SizedBox(height: AppSpacing.lg),
+                    TitikTextField(
+                      label: 'URL Foto (opsional)',
+                      controller: _imageUrlController,
+                      hintText: 'https://... atau tautan Google Drive',
+                      helperText:
+                          'Mendukung URL HTTP/HTTPS atau tautan berbagi Google Drive.',
+                      errorText: _serverFieldErrors['image_url'],
+                      keyboardType: TextInputType.url,
+                      textInputAction: TextInputAction.next,
+                      onChanged: (_) => setState(() {
+                        if (_serverFieldErrors.containsKey('image_url')) {
+                          _serverFieldErrors = Map<String, String>.from(
+                            _serverFieldErrors,
+                          )..remove('image_url');
+                        }
+                      }),
+                      validator: (value) {
+                        final raw = value?.trim() ?? '';
+                        if (raw.isEmpty) return null;
+                        if (!_isValidHttpUrl(raw)) {
+                          return 'Gunakan URL foto HTTP/HTTPS yang valid.';
+                        }
+                        return null;
+                      },
+                    ),
+                    if (showDriveNote) ...<Widget>[
+                      const SizedBox(height: AppSpacing.sm),
+                      Container(
+                        width: double.infinity,
+                        padding: const EdgeInsets.all(AppSpacing.sm),
+                        decoration: BoxDecoration(
+                          color: AppColors.tealTint,
+                          borderRadius:
+                              BorderRadius.circular(AppSpacing.radiusSm),
+                        ),
+                        child: Text(
+                          'Tautan Google Drive dikonversi otomatis ke thumbnail: $normalizedPreviewUrl',
+                          style: AppTheme.bodyStyle(
+                            fontSize: 12,
+                            color: AppColors.tealDeep,
+                          ),
+                        ),
+                      ),
+                    ],
+                    if (normalizedPreviewUrl != null) ...<Widget>[
+                      const SizedBox(height: AppSpacing.md),
+                      FoodArtwork(
+                        category: _category,
+                        photoUrl: normalizedPreviewUrl,
+                        height: 124,
+                        badgeText: 'Pratinjau',
+                      ),
+                    ],
                     const SizedBox(height: AppSpacing.lg),
                     TitikTextField(
                       label: 'Catatan kondisi (opsional)',
@@ -282,7 +527,9 @@ class _TambahMakananScreenState extends State<TambahMakananScreen> {
                 children: <Widget>[
                   Expanded(
                     child: OutlinedButton(
-                      onPressed: () => Navigator.of(context).pop(false),
+                      onPressed: _isSubmitting
+                          ? null
+                          : () => Navigator.of(context).pop(false),
                       child: const Text('Batal'),
                     ),
                   ),
@@ -290,10 +537,21 @@ class _TambahMakananScreenState extends State<TambahMakananScreen> {
                   Expanded(
                     flex: 2,
                     child: FilledButton(
-                      onPressed: _submit,
-                      child: Text(
-                        _isEditing ? 'Simpan perubahan' : 'Tambah makanan',
-                      ),
+                      onPressed: _isSubmitting ? null : _submit,
+                      child: _isSubmitting
+                          ? const SizedBox(
+                              width: 20,
+                              height: 20,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2,
+                                color: AppColors.surface,
+                              ),
+                            )
+                          : Text(
+                              _isEditing
+                                  ? 'Simpan perubahan'
+                                  : 'Tambah makanan',
+                            ),
                     ),
                   ),
                 ],
@@ -312,14 +570,14 @@ class _DatePickerField extends StatelessWidget {
     required this.valueText,
     required this.icon,
     required this.onTap,
-    this.isPlaceholder = false,
+    this.hasError = false,
   });
 
   final String label;
   final String valueText;
   final IconData icon;
   final VoidCallback onTap;
-  final bool isPlaceholder;
+  final bool hasError;
 
   @override
   Widget build(BuildContext context) {
@@ -348,20 +606,25 @@ class _DatePickerField extends StatelessWidget {
               ),
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-                border: Border.all(color: AppColors.border),
+                border: Border.all(
+                  color: hasError ? AppColors.dangerFg : AppColors.border,
+                  width: hasError ? 1.5 : 1,
+                ),
               ),
               child: Row(
                 children: <Widget>[
-                  Icon(icon, size: 18, color: AppColors.teal),
+                  Icon(
+                    icon,
+                    size: 18,
+                    color: hasError ? AppColors.dangerFg : AppColors.teal,
+                  ),
                   const SizedBox(width: AppSpacing.md),
                   Expanded(
                     child: Text(
                       valueText,
                       style: AppTheme.bodyStyle(
                         fontSize: 15,
-                        color: isPlaceholder
-                            ? AppColors.textSecondary
-                            : AppColors.textPrimary,
+                        color: AppColors.textPrimary,
                       ),
                     ),
                   ),
@@ -384,28 +647,24 @@ class _PresetDateChip extends StatelessWidget {
   const _PresetDateChip({
     required this.label,
     required this.onTap,
-    this.isNeutral = false,
   });
 
   final String label;
   final VoidCallback onTap;
-  final bool isNeutral;
 
   @override
   Widget build(BuildContext context) {
     return ActionChip(
       label: Text(label),
       onPressed: onTap,
-      backgroundColor: isNeutral ? AppColors.canvas : AppColors.tealTint,
+      backgroundColor: AppColors.tealTint,
       side: BorderSide(
-        color: isNeutral
-            ? AppColors.border
-            : AppColors.teal.withValues(alpha: 0.25),
+        color: AppColors.teal.withValues(alpha: 0.25),
       ),
       labelStyle: AppTheme.bodyStyle(
         fontSize: 12,
         fontWeight: FontWeight.w600,
-        color: isNeutral ? AppColors.textSecondary : AppColors.teal,
+        color: AppColors.teal,
       ),
     );
   }

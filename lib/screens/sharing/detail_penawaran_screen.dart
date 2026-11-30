@@ -1,7 +1,10 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../app_routes.dart';
+import '../../models/donor_contact.dart';
 import '../../models/food_offer.dart';
+import '../../services/api_client.dart';
 import '../../state/app_state.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_spacing.dart';
@@ -12,8 +15,9 @@ import '../../widgets/info_callout.dart';
 import '../../widgets/status_badge.dart';
 import 'buat_penawaran_screen.dart';
 
-/// Detail view for a single food-sharing offer with metadata, privacy note, and claim/owner actions.
-class DetailPenawaranScreen extends StatelessWidget {
+/// Detail view for a single food-sharing offer with metadata, privacy note,
+/// DonorContact modal sheet, and owner lifecycle actions.
+class DetailPenawaranScreen extends StatefulWidget {
   const DetailPenawaranScreen({
     super.key,
     required this.offerId,
@@ -25,132 +29,74 @@ class DetailPenawaranScreen extends StatelessWidget {
   final OfferIdCallback onLihatLokasi;
   final FoodOfferCallback? onEditOffer;
 
-  Future<void> _showClaimModal(BuildContext context, FoodOffer offer) async {
-    final confirmed = await showModalBottomSheet<bool>(
-      context: context,
-      backgroundColor: AppColors.surface,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(
-          top: Radius.circular(AppSpacing.radiusXl),
-        ),
-      ),
-      builder: (sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(
-              AppSpacing.xl,
-              AppSpacing.lg,
-              AppSpacing.xl,
-              AppSpacing.xl,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  offer.isClaimed
-                      ? 'Hubungi penawar'
-                      : 'Konfirmasi klaim penawaran',
-                  style: AppTheme.editorialStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  offer.title,
-                  style: AppTheme.bodyStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.tealDeep,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.md),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(AppSpacing.lg),
-                  decoration: BoxDecoration(
-                    color: AppColors.olive,
-                    borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-                    border: Border.all(color: AppColors.border),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      _ModalRow(
-                        label: 'Penawar',
-                        value: offer.ownerName,
-                      ),
-                      const SizedBox(height: AppSpacing.sm),
-                      _ModalRow(
-                        label: 'Kontak',
-                        value: offer.ownerContact,
-                      ),
-                      const SizedBox(height: AppSpacing.sm),
-                      _ModalRow(
-                        label: 'Pengambilan',
-                        value: offer.pickupInstruction,
-                      ),
-                      const SizedBox(height: AppSpacing.sm),
-                      _ModalRow(
-                        label: 'Area umum',
-                        value: offer.areaLabel,
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.md),
-                Text(
-                  offer.isClaimed
-                      ? 'Penawaran ini sudah Anda klaim. Sepakati titik temu melalui pesan.'
-                      : 'Dengan mengklaim penawaran ini, Anda berkomitmen menghubungi penawar untuk mengambil makanan sebelum batas waktu.',
-                  style: AppTheme.bodyStyle(
-                    fontSize: 13,
-                    color: AppColors.textSecondary,
-                    height: 1.45,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.xl),
-                Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () => Navigator.of(sheetContext).pop(false),
-                        child: const Text('Tutup'),
-                      ),
-                    ),
-                    if (!offer.isClaimed) ...<Widget>[
-                      const SizedBox(width: AppSpacing.md),
-                      Expanded(
-                        child: FilledButton(
-                          onPressed: () => Navigator.of(sheetContext).pop(true),
-                          child: const Text('Klaim sekarang'),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
+  @override
+  State<DetailPenawaranScreen> createState() => _DetailPenawaranScreenState();
+}
 
-    if (confirmed == true && context.mounted) {
-      AppStateScope.read(context).claimOffer(offer.id);
-      ScaffoldMessenger.of(context).showSnackBar(
+class _DetailPenawaranScreenState extends State<DetailPenawaranScreen> {
+  bool _isLoadingContact = false;
+  bool _isMutating = false;
+
+  void _showSnackBar(String message, {bool isError = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
         SnackBar(
-          content: Text(
-            'Penawaran diklaim. Hubungi ${offer.ownerName} untuk mengambil.',
-          ),
+          content: Text(message),
+          backgroundColor: isError ? AppColors.dangerFg : null,
         ),
       );
+  }
+
+  Future<void> _openDonorContactSheet(FoodOffer offer) async {
+    setState(() => _isLoadingContact = true);
+    try {
+      final contact =
+          await AppStateScope.read(context).getDonorContact(offer.ownerId);
+      if (!mounted) return;
+      setState(() => _isLoadingContact = false);
+      await showModalBottomSheet<void>(
+        context: context,
+        backgroundColor: AppColors.surface,
+        isScrollControlled: true,
+        shape: const RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(
+            top: Radius.circular(AppSpacing.radiusXl),
+          ),
+        ),
+        builder: (sheetContext) => DonorContactModalSheet(
+          offerTitle: offer.title,
+          areaLabel: offer.areaLabel,
+          contact: contact,
+        ),
+      );
+    } on ApiException catch (err) {
+      _showSnackBar(err.message, isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _isLoadingContact = false);
+      }
     }
   }
 
-  Future<void> _confirmDelete(BuildContext context, FoodOffer offer) async {
+  Future<void> _handleCompleteOffer(FoodOffer offer) async {
+    setState(() => _isMutating = true);
+    try {
+      await AppStateScope.read(context).completeOffer(offer.id);
+      if (!mounted) return;
+      _showSnackBar('Penawaran "${offer.title}" ditandai sudah diambil.');
+      Navigator.of(context).maybePop();
+    } on ApiException catch (err) {
+      _showSnackBar(err.message, isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _isMutating = false);
+      }
+    }
+  }
+
+  Future<void> _confirmDelete(FoodOffer offer) async {
     final confirmed = await showModalBottomSheet<bool>(
       context: context,
       backgroundColor: AppColors.surface,
@@ -181,7 +127,7 @@ class DetailPenawaranScreen extends StatelessWidget {
                 ),
                 const SizedBox(height: AppSpacing.sm),
                 Text(
-                  'Penawaran "${offer.title}" akan dihapus dari Papan Berbagi dan peta.',
+                  'Penawaran "${offer.title}" akan dihapus dari Papan Berbagi dan status makanan dikembalikan menjadi Tersimpan.',
                   style: AppTheme.bodyStyle(
                     fontSize: 14,
                     color: AppColors.textSecondary,
@@ -217,20 +163,26 @@ class DetailPenawaranScreen extends StatelessWidget {
       },
     );
 
-    if (confirmed == true && context.mounted) {
-      AppStateScope.read(context).deleteOffer(offer.id);
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _isMutating = true);
+    try {
+      await AppStateScope.read(context).deleteOffer(offer.id);
+      if (!mounted) return;
+      _showSnackBar('Penawaran "${offer.title}" dihapus.');
       Navigator.of(context).maybePop();
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Penawaran "${offer.title}" dihapus.'),
-        ),
-      );
+    } on ApiException catch (err) {
+      _showSnackBar(err.message, isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _isMutating = false);
+      }
     }
   }
 
-  void _handleEdit(BuildContext context, FoodOffer offer) {
-    if (onEditOffer != null) {
-      onEditOffer!(offer);
+  void _handleEdit(FoodOffer offer) {
+    if (widget.onEditOffer != null) {
+      widget.onEditOffer!(offer);
       return;
     }
     Navigator.of(context).push(
@@ -240,12 +192,21 @@ class DetailPenawaranScreen extends StatelessWidget {
     );
   }
 
+  String _formatPostedBy(FoodOffer offer) {
+    final raw = offer.ownerUsername.trim().isNotEmpty
+        ? offer.ownerUsername.trim()
+        : offer.ownerName.trim();
+    final handle = raw.startsWith('@') ? raw : '@$raw';
+    return 'Diposting oleh $handle';
+  }
+
   @override
   Widget build(BuildContext context) {
     final appState = AppStateScope.of(context);
-    final offer = appState.getOfferById(offerId);
+    final offer = appState.getOfferById(widget.offerId);
+    final isUnavailable = offer == null || !offer.isActive || offer.isExpired;
 
-    if (offer == null) {
+    if (isUnavailable) {
       return Scaffold(
         backgroundColor: AppColors.canvas,
         appBar: AppBar(title: const Text('Detail Penawaran')),
@@ -263,7 +224,7 @@ class DetailPenawaranScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: AppSpacing.md),
                   Text(
-                    'Penawaran tidak ditemukan',
+                    'Penawaran tidak tersedia',
                     textAlign: TextAlign.center,
                     style: AppTheme.editorialStyle(
                       fontSize: 20,
@@ -272,7 +233,9 @@ class DetailPenawaranScreen extends StatelessWidget {
                   ),
                   const SizedBox(height: AppSpacing.xs),
                   Text(
-                    'Penawaran ini mungkin sudah diambil atau dihapus oleh pemiliknya.',
+                    offer == null
+                        ? 'Penawaran ini mungkin sudah diambil atau dihapus oleh pemiliknya.'
+                        : 'Penawaran ini sudah tidak aktif atau melewati perkiraan tanggal kedaluwarsa.',
                     textAlign: TextAlign.center,
                     style: AppTheme.bodyStyle(
                       fontSize: 14,
@@ -292,11 +255,9 @@ class DetailPenawaranScreen extends StatelessWidget {
       );
     }
 
-    final heroBadge = offer.isPickedUp
-        ? 'Sudah diambil'
-        : offer.isClaimed
-            ? 'Sudah diklaim'
-            : offer.deadlineLabel;
+    final distanceBadge = offer.distanceKm != null
+        ? '${offer.distanceLabel} dari lokasi bawaan'
+        : offer.areaLabel;
 
     return Scaffold(
       backgroundColor: AppColors.canvas,
@@ -309,11 +270,12 @@ class DetailPenawaranScreen extends StatelessWidget {
               children: <Widget>[
                 FoodArtwork(
                   category: offer.category,
+                  photoUrl: offer.normalizedPhotoUrl,
                   height: 224,
                   borderRadius: const BorderRadius.vertical(
                     bottom: Radius.circular(AppSpacing.radiusXl),
                   ),
-                  badgeText: heroBadge,
+                  badgeText: offer.deadlineLabel,
                 ),
                 Positioned(
                   top: 0,
@@ -376,22 +338,13 @@ class DetailPenawaranScreen extends StatelessWidget {
                             ),
                           ),
                         ),
-                      if (offer.isPickedUp)
-                        const StatusBadge(
-                          label: 'Sudah diambil',
-                          variant: StatusBadgeVariant.safe,
-                          icon: Icons.check_circle_outline_rounded,
-                        )
-                      else if (offer.isClaimed)
-                        const StatusBadge(
-                          label: 'Sudah diklaim',
-                          variant: StatusBadgeVariant.info,
-                          icon: Icons.handshake_outlined,
-                        ),
                       StatusBadge(
-                        label: offer.isMine
-                            ? '0 m (lokasi saya)'
-                            : '${offer.distanceLabel} dari lokasi Anda',
+                        label: offer.category.label,
+                        variant: StatusBadgeVariant.info,
+                        icon: offer.category.icon,
+                      ),
+                      StatusBadge(
+                        label: distanceBadge,
                         variant: StatusBadgeVariant.neutral,
                         icon: Icons.near_me_outlined,
                       ),
@@ -406,7 +359,16 @@ class DetailPenawaranScreen extends StatelessWidget {
                       height: 1.2,
                     ),
                   ),
-                  const SizedBox(height: AppSpacing.sm),
+                  const SizedBox(height: AppSpacing.xs),
+                  Text(
+                    _formatPostedBy(offer),
+                    style: AppTheme.bodyStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                      color: AppColors.teal,
+                    ),
+                  ),
+                  const SizedBox(height: AppSpacing.md),
                   Text(
                     offer.description,
                     style: AppTheme.bodyStyle(
@@ -424,9 +386,11 @@ class DetailPenawaranScreen extends StatelessWidget {
                     child: Column(
                       children: <Widget>[
                         _DetailMetadataRow(
-                          icon: Icons.verified_outlined,
-                          label: 'Kondisi',
-                          value: offer.condition,
+                          icon: Icons.place_outlined,
+                          label: 'Area',
+                          value: offer.distanceKm != null
+                              ? '${offer.areaLabel} (${offer.distanceLabel})'
+                              : offer.areaLabel,
                         ),
                         const Divider(color: AppColors.divider),
                         _DetailMetadataRow(
@@ -436,24 +400,16 @@ class DetailPenawaranScreen extends StatelessWidget {
                         ),
                         const Divider(color: AppColors.divider),
                         _DetailMetadataRow(
-                          icon: Icons.place_outlined,
-                          label: 'Area',
-                          value: offer.areaLabel,
+                          icon: Icons.handshake_outlined,
+                          label: 'Petunjuk pengambilan',
+                          value: offer.pickupInstruction,
                         ),
                         const Divider(color: AppColors.divider),
                         _DetailMetadataRow(
-                          icon: Icons.handshake_outlined,
-                          label: 'Pengambilan',
-                          value: offer.pickupInstruction,
+                          icon: Icons.person_outline_rounded,
+                          label: 'Donor',
+                          value: _formatPostedBy(offer),
                         ),
-                        if (offer.isClaimed || offer.isMine) ...<Widget>[
-                          const Divider(color: AppColors.divider),
-                          _DetailMetadataRow(
-                            icon: Icons.person_outline_rounded,
-                            label: 'Penawar',
-                            value: '${offer.ownerName} (${offer.ownerContact})',
-                          ),
-                        ],
                       ],
                     ),
                   ),
@@ -461,11 +417,11 @@ class DetailPenawaranScreen extends StatelessWidget {
                   InfoCallout(
                     title: 'Lokasi umum',
                     body:
-                        'Titik di peta menunjukkan area umum, bukan alamat pribadi.',
+                        'Titik di peta menunjukkan area umum yang dibulatkan ke 3 desimal, bukan alamat pribadi.',
                     icon: Icons.location_on_outlined,
                     tone: InfoCalloutTone.tealTint,
                     ctaLabel: 'Lihat lokasi',
-                    onCtaPressed: () => onLihatLokasi(offer.id),
+                    onCtaPressed: () => widget.onLihatLokasi(offer.id),
                   ),
                 ],
               ),
@@ -475,19 +431,238 @@ class DetailPenawaranScreen extends StatelessWidget {
       ),
       bottomNavigationBar: _DetailBottomBar(
         offer: offer,
-        onClaimOrContact: () => _showClaimModal(context, offer),
-        onMarkPickedUp: () {
-          AppStateScope.read(context).markOfferPickedUp(offer.id);
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content:
-                  Text('Penawaran "${offer.title}" ditandai sudah diambil.'),
-            ),
-          );
-        },
-        onEdit: () => _handleEdit(context, offer),
-        onDelete: () => _confirmDelete(context, offer),
+        isLoadingContact: _isLoadingContact,
+        isMutating: _isMutating,
+        onContactDonor: () => _openDonorContactSheet(offer),
+        onMarkPickedUp: () => _handleCompleteOffer(offer),
+        onEdit: () => _handleEdit(offer),
+        onDelete: () => _confirmDelete(offer),
       ),
+    );
+  }
+}
+
+/// Privacy-scoped donor contact bottom sheet matching `DonorContactView`.
+/// Displays ONLY `username`, `whatsappNumber`, and `lineId`.
+class DonorContactModalSheet extends StatelessWidget {
+  const DonorContactModalSheet({
+    super.key,
+    required this.offerTitle,
+    required this.areaLabel,
+    required this.contact,
+  });
+
+  final String offerTitle;
+  final String areaLabel;
+  final DonorContact contact;
+
+  Future<void> _copyValue(
+    BuildContext context, {
+    required String label,
+    required String value,
+  }) async {
+    await Clipboard.setData(ClipboardData(text: value));
+    if (!context.mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text('$label disalin: $value')),
+      );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final handle = contact.username.startsWith('@')
+        ? contact.username
+        : '@${contact.username}';
+    final waUrl = contact.whatsappUrl;
+
+    return SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(
+          AppSpacing.xl,
+          AppSpacing.lg,
+          AppSpacing.xl,
+          AppSpacing.xl,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    'Kontak Donor',
+                    style: AppTheme.editorialStyle(
+                      fontSize: 20,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Tutup',
+                  onPressed: () => Navigator.of(context).pop(),
+                  icon: const Icon(Icons.close_rounded),
+                ),
+              ],
+            ),
+            Text(
+              '$offerTitle · $areaLabel',
+              style: AppTheme.bodyStyle(
+                fontSize: 13.5,
+                fontWeight: FontWeight.w600,
+                color: AppColors.teal,
+              ),
+            ),
+            const SizedBox(height: AppSpacing.md),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(AppSpacing.lg),
+              decoration: BoxDecoration(
+                color: AppColors.olive,
+                borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
+                border: Border.all(color: AppColors.border),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  _ContactRow(
+                    icon: Icons.person_outline_rounded,
+                    label: 'Username',
+                    value: handle,
+                  ),
+                  if (contact.whatsappNumber.trim().isNotEmpty) ...<Widget>[
+                    const Divider(height: AppSpacing.lg, color: AppColors.border),
+                    _ContactRow(
+                      icon: Icons.chat_outlined,
+                      label: 'WhatsApp',
+                      value: contact.whatsappNumber.trim(),
+                      subValue: waUrl,
+                      onCopy: () => _copyValue(
+                        context,
+                        label: 'Tautan WhatsApp',
+                        value: waUrl ?? contact.whatsappNumber.trim(),
+                      ),
+                    ),
+                  ],
+                  if (contact.lineId.trim().isNotEmpty) ...<Widget>[
+                    const Divider(height: AppSpacing.lg, color: AppColors.border),
+                    _ContactRow(
+                      icon: Icons.alternate_email_rounded,
+                      label: 'LINE ID',
+                      value: contact.lineId.trim(),
+                      onCopy: () => _copyValue(
+                        context,
+                        label: 'LINE ID',
+                        value: contact.lineId.trim(),
+                      ),
+                    ),
+                  ],
+                  if (!contact.hasAnyContact) ...<Widget>[
+                    const SizedBox(height: AppSpacing.sm),
+                    Text(
+                      'Donor belum mencantumkan nomor WhatsApp atau LINE ID di profilnya.',
+                      style: AppTheme.bodyStyle(
+                        fontSize: 13,
+                        color: AppColors.textSecondary,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+            const SizedBox(height: AppSpacing.md),
+            Text(
+              'Demi privasi, hanya username dan kontak sosial donor yang ditampilkan. Sepakati titik temu sebelum berangkat.',
+              style: AppTheme.bodyStyle(
+                fontSize: 12.5,
+                color: AppColors.textSecondary,
+                height: 1.45,
+              ),
+            ),
+            const SizedBox(height: AppSpacing.lg),
+            SizedBox(
+              width: double.infinity,
+              child: FilledButton(
+                onPressed: () => Navigator.of(context).pop(),
+                child: const Text('Tutup'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ContactRow extends StatelessWidget {
+  const _ContactRow({
+    required this.icon,
+    required this.label,
+    required this.value,
+    this.subValue,
+    this.onCopy,
+  });
+
+  final IconData icon;
+  final String label;
+  final String value;
+  final String? subValue;
+  final VoidCallback? onCopy;
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Icon(icon, size: 18, color: AppColors.oliveDark),
+        const SizedBox(width: AppSpacing.sm),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                label,
+                style: AppTheme.bodyStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.oliveDark,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                value,
+                style: AppTheme.bodyStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  color: AppColors.textPrimary,
+                ),
+              ),
+              if (subValue != null) ...<Widget>[
+                const SizedBox(height: 2),
+                Text(
+                  subValue!,
+                  style: AppTheme.bodyStyle(
+                    fontSize: 12,
+                    color: AppColors.tealDark,
+                  ),
+                ),
+              ],
+            ],
+          ),
+        ),
+        if (onCopy != null)
+          IconButton(
+            tooltip: 'Salin $label',
+            onPressed: onCopy,
+            icon: const Icon(
+              Icons.copy_rounded,
+              size: 18,
+              color: AppColors.tealDark,
+            ),
+          ),
+      ],
     );
   }
 }
@@ -541,58 +716,21 @@ class _DetailMetadataRow extends StatelessWidget {
   }
 }
 
-class _ModalRow extends StatelessWidget {
-  const _ModalRow({
-    required this.label,
-    required this.value,
-  });
-
-  final String label;
-  final String value;
-
-  @override
-  Widget build(BuildContext context) {
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: <Widget>[
-        SizedBox(
-          width: 96,
-          child: Text(
-            label,
-            style: AppTheme.bodyStyle(
-              fontSize: 12.5,
-              fontWeight: FontWeight.w600,
-              color: AppColors.oliveDark,
-            ),
-          ),
-        ),
-        const SizedBox(width: AppSpacing.sm),
-        Expanded(
-          child: Text(
-            value,
-            style: AppTheme.bodyStyle(
-              fontSize: 13,
-              fontWeight: FontWeight.w500,
-              color: AppColors.textPrimary,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-}
-
 class _DetailBottomBar extends StatelessWidget {
   const _DetailBottomBar({
     required this.offer,
-    required this.onClaimOrContact,
+    required this.isLoadingContact,
+    required this.isMutating,
+    required this.onContactDonor,
     required this.onMarkPickedUp,
     required this.onEdit,
     required this.onDelete,
   });
 
   final FoodOffer offer;
-  final VoidCallback onClaimOrContact;
+  final bool isLoadingContact;
+  final bool isMutating;
+  final VoidCallback onContactDonor;
   final VoidCallback onMarkPickedUp;
   final VoidCallback onEdit;
   final VoidCallback onDelete;
@@ -620,16 +758,22 @@ class _DetailBottomBar extends StatelessWidget {
                     SizedBox(
                       width: double.infinity,
                       child: FilledButton.icon(
-                        onPressed: offer.isPickedUp ? null : onMarkPickedUp,
-                        icon: const Icon(
-                          Icons.check_circle_outline_rounded,
-                          size: 18,
-                        ),
-                        label: Text(
-                          offer.isPickedUp
-                              ? 'Sudah Diambil'
-                              : 'Tandai Sudah Diambil',
-                        ),
+                        onPressed:
+                            (isMutating || !offer.isActive) ? null : onMarkPickedUp,
+                        icon: isMutating
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                  color: AppColors.surface,
+                                ),
+                              )
+                            : const Icon(
+                                Icons.check_circle_outline_rounded,
+                                size: 18,
+                              ),
+                        label: const Text('Tandai Sudah Diambil'),
                       ),
                     ),
                     const SizedBox(height: AppSpacing.sm),
@@ -637,7 +781,7 @@ class _DetailBottomBar extends StatelessWidget {
                       children: <Widget>[
                         Expanded(
                           child: OutlinedButton.icon(
-                            onPressed: onEdit,
+                            onPressed: isMutating ? null : onEdit,
                             icon: const Icon(Icons.edit_outlined, size: 17),
                             label: const Text('Edit'),
                           ),
@@ -645,7 +789,7 @@ class _DetailBottomBar extends StatelessWidget {
                         const SizedBox(width: AppSpacing.md),
                         Expanded(
                           child: TextButton.icon(
-                            onPressed: onDelete,
+                            onPressed: isMutating ? null : onDelete,
                             style: TextButton.styleFrom(
                               backgroundColor: AppColors.dangerBg,
                               foregroundColor: AppColors.dangerFg,
@@ -662,44 +806,22 @@ class _DetailBottomBar extends StatelessWidget {
                     ),
                   ],
                 )
-              : Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: onClaimOrContact,
-                        style: OutlinedButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: AppSpacing.md,
-                            vertical: 14,
-                          ),
-                        ),
-                        child: const Text(
-                          'Hubungi Penawar',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: AppSpacing.md),
-                    Expanded(
-                      child: FilledButton(
-                        onPressed: onClaimOrContact,
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: AppSpacing.md,
-                            vertical: 14,
-                          ),
-                        ),
-                        child: Text(
-                          offer.isClaimed
-                              ? 'Sudah Diklaim'
-                              : 'Klaim Penawaran',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      ),
-                    ),
-                  ],
+              : SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: isLoadingContact ? null : onContactDonor,
+                    icon: isLoadingContact
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: AppColors.surface,
+                            ),
+                          )
+                        : const Icon(Icons.chat_bubble_outline_rounded, size: 18),
+                    label: const Text('Hubungi Donor'),
+                  ),
                 ),
         ),
       ),

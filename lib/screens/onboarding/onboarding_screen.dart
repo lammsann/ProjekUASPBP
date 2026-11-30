@@ -1,10 +1,12 @@
 import 'package:flutter/material.dart';
 
+import '../../state/app_state.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_spacing.dart';
 import '../../theme/app_theme.dart';
 import '../../widgets/editorial_card.dart';
 import '../../widgets/titik_brand.dart';
+import '../profile/server_settings_sheet.dart';
 
 /// Entry onboarding screen introducing TitikLapar's fridge tracking and
 /// neighborhood food-sharing workflow.
@@ -27,6 +29,7 @@ class OnboardingScreen extends StatefulWidget {
 class _OnboardingScreenState extends State<OnboardingScreen> {
   late final PageController _pageController;
   int _currentPage = 0;
+  bool _isEnteringPreview = false;
 
   static const List<_OnboardingHighlight> _highlights = <_OnboardingHighlight>[
     _OnboardingHighlight(
@@ -73,8 +76,26 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     super.dispose();
   }
 
+  Future<void> _handlePreview() async {
+    if (_isEnteringPreview) return;
+    setState(() => _isEnteringPreview = true);
+    try {
+      await AppStateScope.read(context).enterPreview();
+      if (mounted) {
+        widget.onPreview();
+      }
+    } finally {
+      if (mounted) {
+        setState(() => _isEnteringPreview = false);
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
+    final apiConfig = AppStateScope.of(context).apiConfig;
+    final isLocalDemo = apiConfig.isLocalDemo;
+
     return Scaffold(
       backgroundColor: AppColors.canvas,
       body: SafeArea(
@@ -106,25 +127,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                             runSpacing: AppSpacing.xs,
                             children: <Widget>[
                               const TitikBrand(fontSize: 22, dotSize: 14),
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: AppSpacing.md,
-                                  vertical: 5,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: AppColors.olive,
-                                  borderRadius: BorderRadius.circular(
-                                    AppSpacing.radiusPill,
-                                  ),
-                                ),
-                                child: Text(
-                                  'Kos & Kampus',
-                                  style: AppTheme.bodyStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w600,
-                                    color: AppColors.oliveDark,
-                                  ),
-                                ),
+                              _ServerModePill(
+                                isLocalDemo: isLocalDemo,
+                                onTap: () => showServerSettingsSheet(context),
                               ),
                             ],
                           ),
@@ -221,26 +226,49 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                       crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: <Widget>[
                         FilledButton(
-                          onPressed: widget.onRegister,
+                          onPressed: _isEnteringPreview ? null : widget.onRegister,
                           child: const Text('Mulai Sekarang'),
                         ),
                         const SizedBox(height: AppSpacing.md),
                         OutlinedButton(
-                          onPressed: widget.onLogin,
+                          onPressed: _isEnteringPreview ? null : widget.onLogin,
                           child: const Text('Masuk'),
                         ),
                         const SizedBox(height: AppSpacing.sm),
                         Center(
                           child: TextButton(
-                            onPressed: widget.onPreview,
-                            child: Text(
-                              'Lihat Pratinjau Aplikasi',
-                              style: AppTheme.bodyStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w600,
-                                color: AppColors.textSecondary,
-                              ),
-                            ),
+                            onPressed: _isEnteringPreview ? null : _handlePreview,
+                            child: _isEnteringPreview
+                                ? Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: <Widget>[
+                                      const SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: AppColors.teal,
+                                        ),
+                                      ),
+                                      const SizedBox(width: AppSpacing.sm),
+                                      Text(
+                                        'Memuat pratinjau...',
+                                        style: AppTheme.bodyStyle(
+                                          fontSize: 13,
+                                          fontWeight: FontWeight.w600,
+                                          color: AppColors.textSecondary,
+                                        ),
+                                      ),
+                                    ],
+                                  )
+                                : Text(
+                                    'Lihat Pratinjau Aplikasi',
+                                    style: AppTheme.bodyStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppColors.textSecondary,
+                                    ),
+                                  ),
                           ),
                         ),
                       ],
@@ -250,6 +278,72 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
               ),
             );
           },
+        ),
+      ),
+    );
+  }
+}
+
+class _ServerModePill extends StatelessWidget {
+  const _ServerModePill({
+    required this.isLocalDemo,
+    required this.onTap,
+  });
+
+  final bool isLocalDemo;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final bg = isLocalDemo ? AppColors.olive : AppColors.tealTint;
+    final fg = isLocalDemo ? AppColors.oliveDark : AppColors.teal;
+    final label = isLocalDemo ? 'Mode: Demo Lokal' : 'Server Live';
+
+    return Material(
+      color: bg,
+      borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
+      child: InkWell(
+        key: const Key('onboarding-server-mode-btn'),
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
+        child: Container(
+          padding: const EdgeInsets.symmetric(
+            horizontal: AppSpacing.md,
+            vertical: 6,
+          ),
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
+            border: Border.all(
+              color: fg.withValues(alpha: 0.25),
+            ),
+          ),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: <Widget>[
+              Icon(
+                isLocalDemo
+                    ? Icons.offline_bolt_outlined
+                    : Icons.cloud_done_outlined,
+                size: 14,
+                color: fg,
+              ),
+              const SizedBox(width: AppSpacing.xs),
+              Text(
+                label,
+                style: AppTheme.bodyStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w600,
+                  color: fg,
+                ),
+              ),
+              const SizedBox(width: 2),
+              Icon(
+                Icons.tune_rounded,
+                size: 13,
+                color: fg,
+              ),
+            ],
+          ),
         ),
       ),
     );

@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../app_routes.dart';
 import '../../models/food_item.dart';
 import '../../models/food_offer.dart';
+import '../../services/api_client.dart';
 import '../../state/app_state.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_spacing.dart';
@@ -11,23 +12,16 @@ import '../../widgets/editorial_card.dart';
 import '../../widgets/food_artwork.dart';
 import '../../widgets/section_header.dart';
 import '../../widgets/status_badge.dart';
+import '../location/lokasi_tersimpan_screen.dart';
 import 'buat_penawaran_screen.dart';
-
-enum _OfferSortMode {
-  nearest('Terdekat'),
-  soonestDeadline('Batas waktu terdekat');
-
-  const _OfferSortMode(this.label);
-
-  final String label;
-}
+import 'detail_penawaran_screen.dart';
 
 enum _BoardSegment {
   all,
   mine,
 }
 
-/// Community food-sharing board with search, radius/sort filters, and owner actions.
+/// Community food-sharing board with search, radius/sort filters, pagination, and owner actions.
 class PapanBerbagiScreen extends StatefulWidget {
   const PapanBerbagiScreen({
     super.key,
@@ -44,20 +38,14 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
   final TextEditingController _searchController = TextEditingController();
 
   String _searchQuery = '';
-  int _radiusMeters = 2000;
-  _OfferSortMode _sortMode = _OfferSortMode.nearest;
+  int? _radiusKm;
+  String _sortBy = 'nearest';
   FoodCategory? _selectedCategory;
   _BoardSegment _segment = _BoardSegment.all;
+  int _currentPage = 1;
+  String? _busyOfferId;
 
-  static const List<int> _radiusOptions = <int>[500, 1000, 2000, 5000];
-  static const List<FoodCategory> _filterCategories = <FoodCategory>[
-    FoodCategory.roti,
-    FoodCategory.sayuran,
-    FoodCategory.minuman,
-    FoodCategory.buah,
-    FoodCategory.nasi,
-    FoodCategory.lauk,
-  ];
+  static const List<int?> _radiusOptions = <int?>[null, 1, 2, 5, 10];
 
   @override
   void dispose() {
@@ -65,62 +53,25 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
     super.dispose();
   }
 
-  String _formatRadiusLabel(int meters) {
-    if (meters < 1000) return '$meters m';
-    final km = meters ~/ 1000;
+  void _showSnackBar(String message, {bool isError = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(message),
+          backgroundColor: isError ? AppColors.dangerFg : null,
+        ),
+      );
+  }
+
+  String _radiusLabel(int? km) {
+    if (km == null) return 'Semua area';
     return '$km km';
   }
 
-  int _deadlineRankMinutes(String label) {
-    final lower = label.toLowerCase();
-    final jamMatch = RegExp(r'(\d+)\s*jam').firstMatch(lower);
-    if (jamMatch != null) {
-      return (int.tryParse(jamMatch.group(1)!) ?? 4) * 60;
-    }
-    if (lower.contains('hari ini') || lower.contains('sampai 19') || lower.contains('.')) {
-      return 8 * 60;
-    }
-    if (lower.contains('besok')) {
-      return 24 * 60;
-    }
-    final hariMatch = RegExp(r'(\d+)\s*hari').firstMatch(lower);
-    if (hariMatch != null) {
-      return (int.tryParse(hariMatch.group(1)!) ?? 2) * 24 * 60;
-    }
-    return 48 * 60;
-  }
-
-  List<FoodOffer> _applyFilters(
-    List<FoodOffer> source, {
-    required bool onlyMine,
-  }) {
-    final query = _searchQuery.trim().toLowerCase();
-    final filtered = source.where((offer) {
-      if (onlyMine && !offer.isMine) return false;
-      if (!offer.isMine && offer.distanceMeters > _radiusMeters) return false;
-      if (_selectedCategory != null && offer.category != _selectedCategory) {
-        return false;
-      }
-      if (query.isNotEmpty) {
-        final haystack =
-            '${offer.title} ${offer.description} ${offer.areaLabel} ${offer.category.label}'
-                .toLowerCase();
-        if (!haystack.contains(query)) return false;
-      }
-      return true;
-    }).toList();
-
-    filtered.sort((a, b) {
-      if (_sortMode == _OfferSortMode.nearest) {
-        return a.distanceMeters.compareTo(b.distanceMeters);
-      }
-      final rankCmp = _deadlineRankMinutes(a.deadlineLabel)
-          .compareTo(_deadlineRankMinutes(b.deadlineLabel));
-      if (rankCmp != 0) return rankCmp;
-      return a.distanceMeters.compareTo(b.distanceMeters);
-    });
-
-    return filtered;
+  String _sortLabel(String sortBy) {
+    return sortBy == 'nearest' ? 'Terdekat' : 'Terbaru';
   }
 
   void _openCreateOffer() {
@@ -130,7 +81,9 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
     }
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => const BuatPenawaranScreen(),
+        builder: (_) => BuatPenawaranScreen(
+          onOpenLocations: _openLocations,
+        ),
       ),
     );
   }
@@ -138,13 +91,50 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
   void _openEditOffer(FoodOffer offer) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => BuatPenawaranScreen(initialOffer: offer),
+        builder: (_) => BuatPenawaranScreen(
+          initialOffer: offer,
+          onOpenLocations: _openLocations,
+        ),
+      ),
+    );
+  }
+
+  void _openOfferDetail(FoodOffer offer) {
+    if (widget.callbacks.onOpenOfferDetail != null) {
+      widget.callbacks.onOpenOfferDetail!(offer);
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DetailPenawaranScreen(
+          offerId: offer.id,
+          onLihatLokasi: (id) {
+            Navigator.of(context).popUntil((r) => r.isFirst);
+            AppStateScope.read(context).focusOfferOnMap(
+              id,
+              switchToMapTab: true,
+            );
+          },
+          onEditOffer: _openEditOffer,
+        ),
+      ),
+    );
+  }
+
+  void _openLocations() {
+    if (widget.callbacks.onOpenLocations != null) {
+      widget.callbacks.onOpenLocations!();
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const LokasiTersimpanScreen(),
       ),
     );
   }
 
   Future<void> _showRadiusSheet() async {
-    final selected = await showModalBottomSheet<int>(
+    final selected = await showModalBottomSheet<int?>(
       context: context,
       backgroundColor: AppColors.surface,
       shape: const RoundedRectangleBorder(
@@ -174,15 +164,15 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
                 ),
                 const SizedBox(height: AppSpacing.xs),
                 Text(
-                  'Tampilkan penawaran makanan di sekitar area Anda.',
+                  'Tampilkan penawaran di sekitar lokasi bawaanmu.',
                   style: AppTheme.bodyStyle(
                     fontSize: 13,
                     color: AppColors.textSecondary,
                   ),
                 ),
                 const SizedBox(height: AppSpacing.lg),
-                ..._radiusOptions.map((meters) {
-                  final isSelected = meters == _radiusMeters;
+                ..._radiusOptions.map((km) {
+                  final isSelected = km == _radiusKm;
                   return ListTile(
                     contentPadding: const EdgeInsets.symmetric(
                       horizontal: AppSpacing.sm,
@@ -197,7 +187,7 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
                           isSelected ? AppColors.teal : AppColors.textSecondary,
                     ),
                     title: Text(
-                      _formatRadiusLabel(meters),
+                      _radiusLabel(km),
                       style: AppTheme.bodyStyle(
                         fontSize: 15,
                         fontWeight:
@@ -213,7 +203,7 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
                             color: AppColors.teal,
                           )
                         : null,
-                    onTap: () => Navigator.of(sheetContext).pop(meters),
+                    onTap: () => Navigator.of(sheetContext).pop(km ?? -1),
                   );
                 }),
               ],
@@ -224,12 +214,15 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
     );
 
     if (selected != null && mounted) {
-      setState(() => _radiusMeters = selected);
+      setState(() {
+        _radiusKm = selected == -1 ? null : selected;
+        _currentPage = 1;
+      });
     }
   }
 
-  Future<void> _showSortSheet() async {
-    final selected = await showModalBottomSheet<_OfferSortMode>(
+  Future<void> _showSortSheet({required bool hasDefaultLocation}) async {
+    final selected = await showModalBottomSheet<String>(
       context: context,
       backgroundColor: AppColors.surface,
       shape: const RoundedRectangleBorder(
@@ -258,40 +251,87 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
                   ),
                 ),
                 const SizedBox(height: AppSpacing.lg),
-                ..._OfferSortMode.values.map((mode) {
-                  final isSelected = mode == _sortMode;
-                  return ListTile(
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: AppSpacing.sm,
+                ListTile(
+                  enabled: hasDefaultLocation,
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: AppSpacing.sm,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
+                  ),
+                  tileColor: hasDefaultLocation && _sortBy == 'nearest'
+                      ? AppColors.tealTint
+                      : null,
+                  leading: Icon(
+                    Icons.near_me_outlined,
+                    color: hasDefaultLocation && _sortBy == 'nearest'
+                        ? AppColors.teal
+                        : AppColors.textSecondary,
+                  ),
+                  title: Text(
+                    'Terdekat',
+                    style: AppTheme.bodyStyle(
+                      fontSize: 15,
+                      fontWeight: hasDefaultLocation && _sortBy == 'nearest'
+                          ? FontWeight.w600
+                          : FontWeight.w500,
+                      color: hasDefaultLocation
+                          ? AppColors.textPrimary
+                          : AppColors.textSecondary,
                     ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
+                  ),
+                  subtitle: !hasDefaultLocation
+                      ? Text(
+                          'Atur lokasi bawaan terlebih dahulu',
+                          style: AppTheme.bodyStyle(
+                            fontSize: 12,
+                            color: AppColors.textSecondary,
+                          ),
+                        )
+                      : null,
+                  trailing: hasDefaultLocation && _sortBy == 'nearest'
+                      ? const Icon(
+                          Icons.check_circle_rounded,
+                          color: AppColors.teal,
+                        )
+                      : null,
+                  onTap: hasDefaultLocation
+                      ? () => Navigator.of(sheetContext).pop('nearest')
+                      : null,
+                ),
+                ListTile(
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: AppSpacing.sm,
+                  ),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
+                  ),
+                  tileColor: (!hasDefaultLocation || _sortBy == 'newest')
+                      ? AppColors.tealTint
+                      : null,
+                  leading: Icon(
+                    Icons.schedule_rounded,
+                    color: (!hasDefaultLocation || _sortBy == 'newest')
+                        ? AppColors.teal
+                        : AppColors.textSecondary,
+                  ),
+                  title: Text(
+                    'Terbaru',
+                    style: AppTheme.bodyStyle(
+                      fontSize: 15,
+                      fontWeight: (!hasDefaultLocation || _sortBy == 'newest')
+                          ? FontWeight.w600
+                          : FontWeight.w500,
                     ),
-                    tileColor: isSelected ? AppColors.tealTint : null,
-                    leading: Icon(
-                      mode == _OfferSortMode.nearest
-                          ? Icons.near_me_outlined
-                          : Icons.schedule_rounded,
-                      color:
-                          isSelected ? AppColors.teal : AppColors.textSecondary,
-                    ),
-                    title: Text(
-                      mode.label,
-                      style: AppTheme.bodyStyle(
-                        fontSize: 15,
-                        fontWeight:
-                            isSelected ? FontWeight.w600 : FontWeight.w500,
-                      ),
-                    ),
-                    trailing: isSelected
-                        ? const Icon(
-                            Icons.check_circle_rounded,
-                            color: AppColors.teal,
-                          )
-                        : null,
-                    onTap: () => Navigator.of(sheetContext).pop(mode),
-                  );
-                }),
+                  ),
+                  trailing: (!hasDefaultLocation || _sortBy == 'newest')
+                      ? const Icon(
+                          Icons.check_circle_rounded,
+                          color: AppColors.teal,
+                        )
+                      : null,
+                  onTap: () => Navigator.of(sheetContext).pop('newest'),
+                ),
               ],
             ),
           ),
@@ -300,138 +340,28 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
     );
 
     if (selected != null && mounted) {
-      setState(() => _sortMode = selected);
+      setState(() {
+        _sortBy = selected;
+        _currentPage = 1;
+      });
     }
   }
 
-  Future<void> _showClaimSheet(FoodOffer offer) async {
-    final confirmed = await showModalBottomSheet<bool>(
-      context: context,
-      backgroundColor: AppColors.surface,
-      isScrollControlled: true,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(
-          top: Radius.circular(AppSpacing.radiusXl),
-        ),
-      ),
-      builder: (sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(
-              AppSpacing.xl,
-              AppSpacing.lg,
-              AppSpacing.xl,
-              AppSpacing.xl,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  offer.isClaimed
-                      ? 'Detail klaim penawaran'
-                      : 'Klaim makanan ini?',
-                  style: AppTheme.editorialStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.sm),
-                Text(
-                  offer.title,
-                  style: AppTheme.bodyStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.tealDeep,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  '${offer.areaLabel} · ${offer.distanceLabel} · ${offer.deadlineLabel}',
-                  style: AppTheme.bodyStyle(
-                    fontSize: 13,
-                    color: AppColors.textSecondary,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.md),
-                Container(
-                  width: double.infinity,
-                  padding: const EdgeInsets.all(AppSpacing.md),
-                  decoration: BoxDecoration(
-                    color: AppColors.olive,
-                    borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-                  ),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: <Widget>[
-                      Text(
-                        'Cara pengambilan',
-                        style: AppTheme.bodyStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w700,
-                          color: AppColors.oliveDark,
-                        ),
-                      ),
-                      const SizedBox(height: AppSpacing.xs),
-                      Text(
-                        offer.pickupInstruction,
-                        style: AppTheme.bodyStyle(
-                          fontSize: 13,
-                          color: AppColors.textPrimary,
-                        ),
-                      ),
-                      const SizedBox(height: AppSpacing.sm),
-                      Text(
-                        '${offer.ownerName} · ${offer.ownerContact}',
-                        style: AppTheme.bodyStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: AppColors.teal,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.xl),
-                Row(
-                  children: <Widget>[
-                    Expanded(
-                      child: OutlinedButton(
-                        onPressed: () => Navigator.of(sheetContext).pop(false),
-                        child: const Text('Tutup'),
-                      ),
-                    ),
-                    if (!offer.isClaimed) ...<Widget>[
-                      const SizedBox(width: AppSpacing.md),
-                      Expanded(
-                        child: FilledButton(
-                          onPressed: () => Navigator.of(sheetContext).pop(true),
-                          child: const Text('Konfirmasi klaim'),
-                        ),
-                      ),
-                    ],
-                  ],
-                ),
-              ],
-            ),
-          ),
-        );
-      },
-    );
-
-    if (confirmed == true && mounted) {
-      AppStateScope.read(context).claimOffer(offer.id);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(
-            'Penawaran "${offer.title}" diklaim. Silakan hubungi ${offer.ownerName}.',
-          ),
-        ),
-      );
+  Future<void> _completeOffer(AppState state, FoodOffer offer) async {
+    setState(() => _busyOfferId = offer.id);
+    try {
+      await state.completeOffer(offer.id);
+      _showSnackBar('Penawaran "${offer.title}" ditandai sudah diambil.');
+    } on ApiException catch (err) {
+      _showSnackBar(err.message, isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _busyOfferId = null);
+      }
     }
   }
 
-  Future<void> _confirmDeleteOffer(FoodOffer offer) async {
+  Future<void> _confirmDeleteOffer(AppState state, FoodOffer offer) async {
     final confirmed = await showModalBottomSheet<bool>(
       context: context,
       backgroundColor: AppColors.surface,
@@ -462,7 +392,7 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
                 ),
                 const SizedBox(height: AppSpacing.sm),
                 Text(
-                  'Penawaran "${offer.title}" akan dihapus dari papan berbagi dan peta komunitas.',
+                  'Penawaran "${offer.title}" akan dihapus dari Papan Berbagi dan status makanan dikembalikan menjadi Tersimpan.',
                   style: AppTheme.bodyStyle(
                     fontSize: 14,
                     color: AppColors.textSecondary,
@@ -498,13 +428,20 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
       },
     );
 
-    if (confirmed == true && mounted) {
-      AppStateScope.read(context).deleteOffer(offer.id);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Penawaran "${offer.title}" dihapus.'),
-        ),
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _busyOfferId = offer.id);
+    try {
+      await state.deleteOffer(offer.id);
+      _showSnackBar(
+        'Penawaran "${offer.title}" dihapus dan makanan kembali ke inventori.',
       );
+    } on ApiException catch (err) {
+      _showSnackBar(err.message, isError: true);
+    } finally {
+      if (mounted) {
+        setState(() => _busyOfferId = null);
+      }
     }
   }
 
@@ -512,290 +449,284 @@ class _PapanBerbagiScreenState extends State<PapanBerbagiScreen> {
     _searchController.clear();
     setState(() {
       _searchQuery = '';
-      _radiusMeters = 5000;
+      _radiusKm = null;
       _selectedCategory = null;
-      _sortMode = _OfferSortMode.nearest;
+      _segment = _BoardSegment.all;
+      _currentPage = 1;
     });
   }
 
   @override
   Widget build(BuildContext context) {
     final appState = AppStateScope.of(context);
-    final allFiltered = _applyFilters(appState.offers, onlyMine: false);
-    final myFiltered = _applyFilters(appState.offers, onlyMine: true);
-    final displayedOffers =
-        _segment == _BoardSegment.all ? allFiltered : myFiltered;
+    final hasDefaultLocation = appState.defaultLocation != null;
+    final effectiveSort = hasDefaultLocation ? _sortBy : 'newest';
+    final effectiveRadius = hasDefaultLocation ? _radiusKm : null;
+
+    final page = appState.getBoardOffers(
+      query: _searchQuery,
+      category: _selectedCategory,
+      mineOnly: _segment == _BoardSegment.mine,
+      radiusKm: effectiveRadius,
+      sortBy: effectiveSort,
+      page: _currentPage,
+    );
 
     return Scaffold(
       backgroundColor: AppColors.canvas,
       body: SafeArea(
-        bottom: false,
-        child: CustomScrollView(
-          slivers: <Widget>[
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(
-                AppSpacing.xl,
-                AppSpacing.lg,
-                AppSpacing.xl,
-                AppSpacing.md,
+        child: RefreshIndicator(
+          color: AppColors.teal,
+          onRefresh: () => appState.refreshPosts(),
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(
+              AppSpacing.xl,
+              AppSpacing.lg,
+              AppSpacing.xl,
+              AppSpacing.xxxl,
+            ),
+            children: <Widget>[
+              SectionHeader(
+                title: 'Papan Berbagi',
+                subtitle: 'Yang berlebih di kosmu, mungkin dibutuhkan di sebelah.',
+                titleFontSize: 26,
+                trailing: FilledButton.icon(
+                  onPressed: _openCreateOffer,
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(0, 40),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: AppSpacing.md,
+                      vertical: 8,
+                    ),
+                  ),
+                  icon: const Icon(Icons.add_rounded, size: 18),
+                  label: const Text('+ Tawarkan'),
+                ),
               ),
-              sliver: SliverToBoxAdapter(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
+              const SizedBox(height: AppSpacing.lg),
+              TextField(
+                controller: _searchController,
+                onChanged: (value) => setState(() {
+                  _searchQuery = value;
+                  _currentPage = 1;
+                }),
+                style: AppTheme.bodyStyle(
+                  fontSize: 14.5,
+                  color: AppColors.textPrimary,
+                ),
+                decoration: InputDecoration(
+                  hintText: 'Cari makanan atau area...',
+                  prefixIcon: const Icon(
+                    Icons.search_rounded,
+                    color: AppColors.teal,
+                    size: 20,
+                  ),
+                  suffixIcon: _searchQuery.isNotEmpty
+                      ? IconButton(
+                          tooltip: 'Hapus pencarian',
+                          icon: const Icon(
+                            Icons.close_rounded,
+                            size: 18,
+                            color: AppColors.textSecondary,
+                          ),
+                          onPressed: () {
+                            _searchController.clear();
+                            setState(() {
+                              _searchQuery = '';
+                              _currentPage = 1;
+                            });
+                          },
+                        )
+                      : null,
+                ),
+              ),
+              const SizedBox(height: AppSpacing.md),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
                   children: <Widget>[
-                    SectionHeader(
-                      title: 'Papan Berbagi',
-                      subtitle:
-                          'Yang berlebih di kosmu, mungkin dibutuhkan di sebelah.',
-                      titleFontSize: 26,
-                      trailing: _CreateOfferPillButton(
-                        onTap: _openCreateOffer,
-                      ),
+                    _ControlPill(
+                      icon: Icons.radar_rounded,
+                      label: 'Radius: ${_radiusLabel(effectiveRadius)}',
+                      disabled: !hasDefaultLocation,
+                      onTap: hasDefaultLocation ? _showRadiusSheet : null,
                     ),
-                    const SizedBox(height: AppSpacing.lg),
-                    TextField(
-                      controller: _searchController,
-                      onChanged: (value) =>
-                          setState(() => _searchQuery = value),
-                      style: AppTheme.bodyStyle(
-                        fontSize: 14,
-                        color: AppColors.textPrimary,
+                    const SizedBox(width: AppSpacing.sm),
+                    _ControlPill(
+                      icon: Icons.sort_rounded,
+                      label: 'Urut: ${_sortLabel(page.effectiveSortBy)}',
+                      disabled: false,
+                      onTap: () => _showSortSheet(
+                        hasDefaultLocation: hasDefaultLocation,
                       ),
-                      decoration: InputDecoration(
-                        hintText: 'Cari makanan atau lokasi...',
-                        prefixIcon: const Icon(
-                          Icons.search_rounded,
-                          color: AppColors.textSecondary,
-                          size: 20,
-                        ),
-                        suffixIcon: _searchQuery.isNotEmpty
-                            ? IconButton(
-                                tooltip: 'Hapus pencarian',
-                                icon: const Icon(
-                                  Icons.close_rounded,
-                                  size: 18,
-                                  color: AppColors.textSecondary,
-                                ),
-                                onPressed: () {
-                                  _searchController.clear();
-                                  setState(() => _searchQuery = '');
-                                },
-                              )
-                            : null,
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: AppSpacing.lg,
-                          vertical: 12,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: AppSpacing.md),
-                    Wrap(
-                      spacing: AppSpacing.sm,
-                      runSpacing: AppSpacing.sm,
-                      children: <Widget>[
-                        _ControlPill(
-                          icon: Icons.radar_rounded,
-                          label: 'Radius ${_formatRadiusLabel(_radiusMeters)}',
-                          onTap: _showRadiusSheet,
-                        ),
-                        _ControlPill(
-                          icon: Icons.swap_vert_rounded,
-                          label: _sortMode.label,
-                          onTap: _showSortSheet,
-                        ),
-                      ],
                     ),
                   ],
                 ),
               ),
-            ),
-            SliverToBoxAdapter(
-              child: SizedBox(
-                height: 40,
-                child: ListView.separated(
-                  padding: const EdgeInsets.symmetric(horizontal: AppSpacing.xl),
-                  scrollDirection: Axis.horizontal,
-                  itemCount: _filterCategories.length + 1,
-                  separatorBuilder: (_, _) =>
-                      const SizedBox(width: AppSpacing.sm),
-                  itemBuilder: (context, index) {
-                    if (index == 0) {
-                      return _CategoryFilterChip(
-                        label: 'Semua',
-                        selected: _selectedCategory == null,
-                        onTap: () => setState(() => _selectedCategory = null),
-                      );
-                    }
-                    final category = _filterCategories[index - 1];
-                    return _CategoryFilterChip(
-                      label: category.label,
-                      icon: category.icon,
-                      selected: _selectedCategory == category,
-                      onTap: () => setState(() {
-                        _selectedCategory =
-                            _selectedCategory == category ? null : category;
-                      }),
-                    );
-                  },
-                ),
-              ),
-            ),
-            SliverPadding(
-              padding: const EdgeInsets.fromLTRB(
-                AppSpacing.xl,
-                AppSpacing.lg,
-                AppSpacing.xl,
-                AppSpacing.md,
-              ),
-              sliver: SliverToBoxAdapter(
-                child: _SegmentedBoardTabs(
-                  allCount: allFiltered.length,
-                  selectedSegment: _segment,
-                  onChanged: (next) => setState(() => _segment = next),
-                ),
-              ),
-            ),
-            if (displayedOffers.isEmpty)
-              SliverPadding(
-                padding: const EdgeInsets.fromLTRB(
-                  AppSpacing.xl,
-                  AppSpacing.sm,
-                  AppSpacing.xl,
-                  AppSpacing.xxxl,
-                ),
-                sliver: SliverToBoxAdapter(
-                  child: EditorialCard(
-                    child: Column(
+              if (!hasDefaultLocation) ...<Widget>[
+                const SizedBox(height: AppSpacing.sm),
+                InkWell(
+                  onTap: _openLocations,
+                  borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: AppSpacing.md,
+                      vertical: AppSpacing.sm,
+                    ),
+                    decoration: BoxDecoration(
+                      color: AppColors.tealTint,
+                      borderRadius:
+                          BorderRadius.circular(AppSpacing.radiusPill),
+                      border: Border.all(
+                        color: AppColors.teal.withValues(alpha: 0.28),
+                      ),
+                    ),
+                    child: Row(
                       children: <Widget>[
-                        Container(
-                          width: 48,
-                          height: 48,
-                          decoration: const BoxDecoration(
-                            color: AppColors.olive,
-                            shape: BoxShape.circle,
-                          ),
-                          child: const Icon(
-                            Icons.volunteer_activism_outlined,
-                            color: AppColors.oliveDark,
+                        const Icon(
+                          Icons.location_searching_rounded,
+                          size: 16,
+                          color: AppColors.teal,
+                        ),
+                        const SizedBox(width: AppSpacing.sm),
+                        Expanded(
+                          child: Text(
+                            'Atur lokasi bawaan untuk filter radius & jarak terdekat',
+                            style: AppTheme.bodyStyle(
+                              fontSize: 12.5,
+                              fontWeight: FontWeight.w600,
+                              color: AppColors.tealDark,
+                            ),
                           ),
                         ),
-                        const SizedBox(height: AppSpacing.md),
-                        Text(
-                          _segment == _BoardSegment.mine
-                              ? 'Belum ada penawaran Anda'
-                              : 'Tidak ada penawaran yang cocok',
-                          textAlign: TextAlign.center,
-                          style: AppTheme.editorialStyle(
-                            fontSize: 18,
-                            fontWeight: FontWeight.w600,
-                          ),
+                        const Icon(
+                          Icons.chevron_right_rounded,
+                          size: 18,
+                          color: AppColors.teal,
                         ),
-                        const SizedBox(height: AppSpacing.xs),
-                        Text(
-                          _segment == _BoardSegment.mine
-                              ? 'Bagikan makanan berlebih dari kosmu agar tidak terbuang.'
-                              : 'Coba perluas radius atau ubah kata kunci pencarian.',
-                          textAlign: TextAlign.center,
-                          style: AppTheme.bodyStyle(
-                            fontSize: 13,
-                            color: AppColors.textSecondary,
-                          ),
-                        ),
-                        const SizedBox(height: AppSpacing.lg),
-                        if (_segment == _BoardSegment.mine)
-                          FilledButton.icon(
-                            onPressed: _openCreateOffer,
-                            icon: const Icon(Icons.add_rounded, size: 18),
-                            label: const Text('Buat penawaran'),
-                          )
-                        else
-                          OutlinedButton(
-                            onPressed: _resetFilters,
-                            child: const Text('Atur ulang filter'),
-                          ),
                       ],
                     ),
                   ),
                 ),
-              )
-            else
-              SliverPadding(
-                padding: const EdgeInsets.fromLTRB(
-                  AppSpacing.xl,
-                  0,
-                  AppSpacing.xl,
-                  AppSpacing.xxxl,
+              ],
+              const SizedBox(height: AppSpacing.md),
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: <Widget>[
+                    _CategoryFilterChip(
+                      label: 'Semua',
+                      selected: _selectedCategory == null,
+                      onTap: () => setState(() {
+                        _selectedCategory = null;
+                        _currentPage = 1;
+                      }),
+                    ),
+                    ...FoodCategory.values.map((category) {
+                      return Padding(
+                        padding: const EdgeInsets.only(left: AppSpacing.sm),
+                        child: _CategoryFilterChip(
+                          label: category.label,
+                          icon: category.icon,
+                          selected: _selectedCategory == category,
+                          onTap: () => setState(() {
+                            _selectedCategory =
+                                _selectedCategory == category ? null : category;
+                            _currentPage = 1;
+                          }),
+                        ),
+                      );
+                    }),
+                  ],
                 ),
-                sliver: SliverList.separated(
-                  itemCount: displayedOffers.length,
-                  separatorBuilder: (_, _) =>
-                      const SizedBox(height: AppSpacing.md),
-                  itemBuilder: (context, index) {
-                    final offer = displayedOffers[index];
-                    return _OfferCard(
-                      offer: offer,
-                      onTap: () => widget.callbacks.onOpenOfferDetail?.call(
-                        offer,
+              ),
+              const SizedBox(height: AppSpacing.md),
+              _SegmentedBoardTabs(
+                allCount: page.allCount,
+                selectedSegment: _segment,
+                onChanged: (next) => setState(() {
+                  _segment = next;
+                  _currentPage = 1;
+                }),
+              ),
+              const SizedBox(height: AppSpacing.lg),
+              if (page.offers.isEmpty)
+                EditorialCard(
+                  child: Column(
+                    children: <Widget>[
+                      const Icon(
+                        Icons.volunteer_activism_outlined,
+                        size: 38,
+                        color: AppColors.textSecondary,
                       ),
-                      onClaimTap: () => _showClaimSheet(offer),
-                      onMarkPickedUpTap: () {
-                        AppStateScope.read(context).markOfferPickedUp(offer.id);
-                        ScaffoldMessenger.of(context).showSnackBar(
-                          SnackBar(
-                            content: Text(
-                              'Penawaran "${offer.title}" ditandai sudah diambil.',
+                      const SizedBox(height: AppSpacing.md),
+                      Text(
+                        _segment == _BoardSegment.mine
+                            ? 'Belum ada penawaran aktif darimu'
+                            : 'Belum ada penawaran yang cocok',
+                        textAlign: TextAlign.center,
+                        style: AppTheme.editorialStyle(
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: AppSpacing.xs),
+                      Text(
+                        _segment == _BoardSegment.mine
+                            ? 'Bagikan makanan yang masih layak di kulkasmu agar tidak terbuang.'
+                            : 'Coba ubah kata kunci, kategori, atau perluas radius pencarian.',
+                        textAlign: TextAlign.center,
+                        style: AppTheme.bodyStyle(
+                          fontSize: 13.5,
+                          color: AppColors.textSecondary,
+                        ),
+                      ),
+                      const SizedBox(height: AppSpacing.lg),
+                      Wrap(
+                        spacing: AppSpacing.sm,
+                        runSpacing: AppSpacing.sm,
+                        alignment: WrapAlignment.center,
+                        children: <Widget>[
+                          if (_segment == _BoardSegment.mine)
+                            FilledButton.icon(
+                              onPressed: _openCreateOffer,
+                              icon: const Icon(Icons.add_rounded, size: 18),
+                              label: const Text('Tawarkan Makanan'),
+                            )
+                          else
+                            OutlinedButton(
+                              onPressed: _resetFilters,
+                              child: const Text('Reset Filter'),
                             ),
-                          ),
-                        );
-                      },
+                        ],
+                      ),
+                    ],
+                  ),
+                )
+              else ...<Widget>[
+                ...page.offers.map(
+                  (offer) => Padding(
+                    padding: const EdgeInsets.only(bottom: AppSpacing.lg),
+                    child: _OfferCard(
+                      offer: offer,
+                      isBusy: _busyOfferId == offer.id,
+                      onTap: () => _openOfferDetail(offer),
+                      onDetailTap: () => _openOfferDetail(offer),
+                      onCompleteTap: () => _completeOffer(appState, offer),
                       onEditTap: () => _openEditOffer(offer),
-                      onDeleteTap: () => _confirmDeleteOffer(offer),
-                    );
-                  },
+                      onDeleteTap: () => _confirmDeleteOffer(appState, offer),
+                    ),
+                  ),
                 ),
-              ),
-          ],
-        ),
-      ),
-    );
-  }
-}
-
-class _CreateOfferPillButton extends StatelessWidget {
-  const _CreateOfferPillButton({required this.onTap});
-
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    return Material(
-      color: AppColors.teal,
-      borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
-      child: InkWell(
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(
-            horizontal: AppSpacing.md,
-            vertical: 9,
-          ),
-          child: Row(
-            mainAxisSize: MainAxisSize.min,
-            children: <Widget>[
-              const Icon(
-                Icons.add_rounded,
-                size: 16,
-                color: AppColors.surface,
-              ),
-              const SizedBox(width: AppSpacing.xs),
-              Text(
-                'Tawarkan',
-                style: AppTheme.bodyStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: AppColors.surface,
-                ),
-              ),
+                if (page.hasMore)
+                  Center(
+                    child: OutlinedButton.icon(
+                      onPressed: () => setState(() => _currentPage += 1),
+                      icon: const Icon(Icons.expand_more_rounded, size: 18),
+                      label: const Text('Lihat lebih banyak penawaran'),
+                    ),
+                  ),
+              ],
             ],
           ),
         ),
@@ -808,20 +739,22 @@ class _ControlPill extends StatelessWidget {
   const _ControlPill({
     required this.icon,
     required this.label,
-    required this.onTap,
+    required this.disabled,
+    this.onTap,
   });
 
   final IconData icon;
   final String label;
-  final VoidCallback onTap;
+  final bool disabled;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: AppColors.surface,
+      color: disabled ? AppColors.divider.withValues(alpha: 0.6) : AppColors.surface,
       borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
       child: InkWell(
-        onTap: onTap,
+        onTap: disabled ? null : onTap,
         borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
         child: Container(
           padding: const EdgeInsets.symmetric(
@@ -830,23 +763,31 @@ class _ControlPill extends StatelessWidget {
           ),
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
-            border: Border.all(color: AppColors.border),
+            border: Border.all(
+              color: disabled ? AppColors.divider : AppColors.border,
+            ),
           ),
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              Icon(icon, size: 16, color: AppColors.teal),
+              Icon(
+                icon,
+                size: 16,
+                color: disabled ? AppColors.textSecondary : AppColors.teal,
+              ),
               const SizedBox(width: 6),
               Text(
                 label,
                 style: AppTheme.bodyStyle(
                   fontSize: 13,
                   fontWeight: FontWeight.w600,
-                  color: AppColors.textPrimary,
+                  color: disabled
+                      ? AppColors.textSecondary
+                      : AppColors.textPrimary,
                 ),
               ),
               const SizedBox(width: 2),
-              const Icon(
+              Icon(
                 Icons.keyboard_arrow_down_rounded,
                 size: 18,
                 color: AppColors.textSecondary,
@@ -1007,22 +948,28 @@ class _SegmentButton extends StatelessWidget {
 class _OfferCard extends StatelessWidget {
   const _OfferCard({
     required this.offer,
+    required this.isBusy,
     required this.onTap,
-    required this.onClaimTap,
-    required this.onMarkPickedUpTap,
+    required this.onDetailTap,
+    required this.onCompleteTap,
     required this.onEditTap,
     required this.onDeleteTap,
   });
 
   final FoodOffer offer;
+  final bool isBusy;
   final VoidCallback onTap;
-  final VoidCallback onClaimTap;
-  final VoidCallback onMarkPickedUpTap;
+  final VoidCallback onDetailTap;
+  final VoidCallback onCompleteTap;
   final VoidCallback onEditTap;
   final VoidCallback onDeleteTap;
 
   @override
   Widget build(BuildContext context) {
+    final locationText = offer.distanceKm != null
+        ? '${offer.areaLabel} · ${offer.distanceLabel}'
+        : offer.areaLabel;
+
     return EditorialCard(
       highlighted: offer.isMine,
       padding: EdgeInsets.zero,
@@ -1032,6 +979,7 @@ class _OfferCard extends StatelessWidget {
         children: <Widget>[
           FoodArtwork(
             category: offer.category,
+            photoUrl: offer.normalizedPhotoUrl,
             height: 124,
             borderRadius: const BorderRadius.vertical(
               top: Radius.circular(AppSpacing.radiusLg - 1),
@@ -1069,24 +1017,21 @@ class _OfferCard extends StatelessWidget {
                         ),
                       ),
                     StatusBadge(
-                      label: offer.condition,
+                      label: offer.category.label,
                       variant: StatusBadgeVariant.neutral,
+                      icon: offer.category.icon,
                       compact: true,
                     ),
-                    if (offer.isPickedUp)
-                      const StatusBadge(
-                        label: 'Sudah diambil',
-                        variant: StatusBadgeVariant.safe,
-                        icon: Icons.check_circle_outline_rounded,
-                        compact: true,
-                      )
-                    else if (offer.isClaimed)
-                      const StatusBadge(
-                        label: 'Sudah diklaim',
-                        variant: StatusBadgeVariant.info,
-                        icon: Icons.handshake_outlined,
-                        compact: true,
-                      ),
+                    StatusBadge(
+                      label: offer.deadlineLabel,
+                      variant: offer.daysUntilExpiration <= 1
+                          ? StatusBadgeVariant.danger
+                          : offer.daysUntilExpiration <= 3
+                              ? StatusBadgeVariant.warning
+                              : StatusBadgeVariant.safe,
+                      icon: Icons.schedule_rounded,
+                      compact: true,
+                    ),
                   ],
                 ),
                 const SizedBox(height: AppSpacing.md),
@@ -1120,9 +1065,7 @@ class _OfferCard extends StatelessWidget {
                     const SizedBox(width: AppSpacing.xs),
                     Expanded(
                       child: Text(
-                        offer.isMine
-                            ? '${offer.areaLabel} · 0 m (lokasi saya)'
-                            : '${offer.areaLabel} · ${offer.distanceLabel}',
+                        locationText,
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: AppTheme.bodyStyle(
@@ -1143,17 +1086,11 @@ class _OfferCard extends StatelessWidget {
                     runSpacing: AppSpacing.sm,
                     children: <Widget>[
                       _ActionPill(
-                        label: offer.isPickedUp
-                            ? 'Sudah Diambil'
-                            : 'Tandai Sudah Diambil',
+                        label: 'Tandai Sudah Diambil',
                         icon: Icons.check_circle_outline_rounded,
-                        backgroundColor: offer.isPickedUp
-                            ? AppColors.olive
-                            : AppColors.teal,
-                        foregroundColor: offer.isPickedUp
-                            ? AppColors.oliveDark
-                            : AppColors.surface,
-                        onTap: offer.isPickedUp ? null : onMarkPickedUpTap,
+                        backgroundColor: AppColors.teal,
+                        foregroundColor: AppColors.surface,
+                        onTap: isBusy ? null : onCompleteTap,
                       ),
                       _ActionPill(
                         label: 'Edit',
@@ -1161,14 +1098,14 @@ class _OfferCard extends StatelessWidget {
                         backgroundColor: AppColors.surface,
                         foregroundColor: AppColors.tealDeep,
                         borderColor: AppColors.border,
-                        onTap: onEditTap,
+                        onTap: isBusy ? null : onEditTap,
                       ),
                       _ActionPill(
                         label: 'Hapus',
                         icon: Icons.delete_outline_rounded,
                         backgroundColor: AppColors.dangerBg,
                         foregroundColor: AppColors.dangerFg,
-                        onTap: onDeleteTap,
+                        onTap: isBusy ? null : onDeleteTap,
                       ),
                     ],
                   )
@@ -1177,7 +1114,7 @@ class _OfferCard extends StatelessWidget {
                     children: <Widget>[
                       Expanded(
                         child: Text(
-                          'Ketuk kartu untuk detail pengambilan',
+                          'Ketuk untuk detail & kontak donor',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: AppTheme.bodyStyle(
@@ -1188,17 +1125,11 @@ class _OfferCard extends StatelessWidget {
                       ),
                       const SizedBox(width: AppSpacing.sm),
                       _ActionPill(
-                        label: offer.isClaimed ? 'Diklaim' : 'Klaim',
-                        icon: offer.isClaimed
-                            ? Icons.check_rounded
-                            : Icons.volunteer_activism_outlined,
-                        backgroundColor: offer.isClaimed
-                            ? AppColors.tealTint
-                            : AppColors.teal,
-                        foregroundColor: offer.isClaimed
-                            ? AppColors.teal
-                            : AppColors.surface,
-                        onTap: onClaimTap,
+                        label: 'Lihat Detail',
+                        icon: Icons.volunteer_activism_outlined,
+                        backgroundColor: AppColors.teal,
+                        foregroundColor: AppColors.surface,
+                        onTap: onDetailTap,
                       ),
                     ],
                   ),

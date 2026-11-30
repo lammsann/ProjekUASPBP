@@ -1,216 +1,180 @@
 import 'dart:collection';
+import 'dart:math' as math;
 
 import 'package:flutter/widgets.dart';
+import 'package:http/http.dart' as http;
 
 import '../models/app_notification.dart';
+import '../models/donor_contact.dart';
 import '../models/food_item.dart';
 import '../models/food_offer.dart';
+import '../models/saved_location.dart';
 import '../models/user_profile.dart';
+import '../services/api_client.dart';
+import '../services/api_config.dart';
+import '../services/local_repository.dart';
+import '../services/nominatim_service.dart';
+import '../services/remote_repository.dart';
+import '../services/session_storage.dart';
+import '../services/titiklapar_repository.dart';
+
+/// Paginated, filtered, and sorted result for Papan Berbagi (6 per page).
+class BoardOffersPage {
+  const BoardOffersPage({
+    required this.offers,
+    required this.totalCount,
+    required this.allCount,
+    required this.visibleCount,
+    required this.pageNumber,
+    required this.hasMore,
+    required this.hasOrigin,
+    required this.effectiveRadiusKm,
+    required this.effectiveSortBy,
+  });
+
+  final List<FoodOffer> offers;
+  final int totalCount;
+  final int allCount;
+  final int visibleCount;
+  final int pageNumber;
+  final bool hasMore;
+  final bool hasOrigin;
+  final int? effectiveRadiusKm;
+  final String effectiveSortBy;
+}
 
 /// Central reactive application state for TitikLapar.
 class AppState extends ChangeNotifier {
-  AppState({bool startAuthenticated = false})
-      : _isAuthenticated = startAuthenticated;
+  AppState({
+    TitikLaparRepository? repository,
+    ApiConfig? apiConfig,
+    SessionStorage? sessionStorage,
+    NominatimService? nominatimService,
+    this._httpClient,
+    bool startAuthenticated = false,
+  })  : _customRepository = repository,
+        _apiConfig = apiConfig ?? const ApiConfig(),
+        _sessionStorage = sessionStorage ?? MemorySessionStorage(),
+        _nominatimService = nominatimService ?? NominatimService(),
+        _isAuthenticated = startAuthenticated {
+    _repository = _customRepository ?? _buildRepositoryForConfig(_apiConfig);
+    if (_isAuthenticated && _repository is LocalTitikLaparRepository) {
+      _hydrateSyncFromLocal(_repository as LocalTitikLaparRepository);
+    }
+  }
 
-  static final DateTime _demoReferenceDate = DateTime(2026, 9, 26);
+  static const int offersPerPage = 6;
 
+  final TitikLaparRepository? _customRepository;
+  final SessionStorage _sessionStorage;
+  final NominatimService _nominatimService;
+  final http.Client? _httpClient;
+
+  late TitikLaparRepository _repository;
+  ApiConfig _apiConfig;
+
+  String? _token;
+  int? _userId;
   bool _isAuthenticated;
+  bool _isLoading = false;
+  String? _errorMessage;
   int _selectedTabIndex = 0;
   String? _focusedOfferIdForMap;
-  int _nextIdCounter = 100;
 
   UserProfile _profile = const UserProfile();
+  List<FoodItem> _foods = <FoodItem>[];
+  List<SavedLocation> _locations = <SavedLocation>[];
+  List<FoodOffer> _offers = <FoodOffer>[];
+  List<MapPin> _mapPins = <MapPin>[];
+  List<AppNotification> _notifications = <AppNotification>[];
 
-  final List<FoodItem> _foods = <FoodItem>[
-    FoodItem(
-      id: 'food-1',
-      name: 'Bayam segar',
-      category: FoodCategory.sayuran,
-      purchasedAt: DateTime(2026, 9, 24),
-      expiresAt: DateTime(2026, 9, 27),
-      isEstimated: true,
-      notes: 'Simpan di rak bawah kulkas dalam kantong berlubang.',
-      referenceDate: _demoReferenceDate,
-    ),
-    FoodItem(
-      id: 'food-2',
-      name: 'Susu kedelai',
-      category: FoodCategory.minuman,
-      purchasedAt: DateTime(2026, 9, 24),
-      expiresAt: DateTime(2026, 9, 29),
-      isEstimated: true,
-      notes: 'Sudah dibuka separuh, taruh di bagian pintu dalam yang dingin.',
-      referenceDate: _demoReferenceDate,
-    ),
-    FoodItem(
-      id: 'food-3',
-      name: 'Roti gandum',
-      category: FoodCategory.roti,
-      purchasedAt: DateTime(2026, 9, 26),
-      expiresAt: DateTime(2026, 10, 1),
-      isEstimated: false,
-      notes: 'Kemasan masih rapat, cocok untuk sarapan besok.',
-      referenceDate: _demoReferenceDate,
-    ),
-  ];
-
-  final List<FoodOffer> _offers = <FoodOffer>[
-    const FoodOffer(
-      id: 'offer-1',
-      pinNumber: 1,
-      title: 'Roti gandum, masih utuh',
-      category: FoodCategory.roti,
-      condition: 'Belum dibuka',
-      deadlineLabel: '4 jam lagi',
-      description: 'Beli dua, satu belum dibuka. Ambil di lobi kos putri.',
-      areaLabel: 'Beji, Depok',
-      pickupInstruction: 'Sore hari, konfirmasi lewat pesan',
-      distanceMeters: 350,
-      distanceLabel: '350 m',
-      isMine: false,
-      mapPosition: Offset(0.38, 0.36),
-      ownerName: 'Rani P.',
-      ownerContact: 'WhatsApp · 0813-2200-4110',
-    ),
-    const FoodOffer(
-      id: 'offer-2',
-      pinNumber: 2,
-      title: 'Sayur sop siap dimasak',
-      category: FoodCategory.sayuran,
-      condition: 'Masih segar',
-      deadlineLabel: 'Sampai 19.00',
-      description: 'Wortel, kol, dan buncis. Sudah dicuci bersih.',
-      areaLabel: 'Kukusan, Depok',
-      pickupInstruction: 'Ambil di teras rumah, konfirmasi sebelum datang',
-      distanceMeters: 800,
-      distanceLabel: '800 m',
-      isMine: false,
-      mapPosition: Offset(0.24, 0.56),
-      ownerName: 'Ibu Sari',
-      ownerContact: 'WhatsApp · 0812-8891-3302',
-    ),
-    const FoodOffer(
-      id: 'offer-3',
-      pinNumber: 3,
-      title: 'Susu kedelai 2 botol',
-      category: FoodCategory.minuman,
-      condition: 'Tersegel dingin',
-      deadlineLabel: 'Besok pagi',
-      description: 'Masih tersegel dan selalu disimpan dingin.',
-      areaLabel: 'Pondok Cina, Depok',
-      pickupInstruction: 'Bawa tas pendingin bila perlu, konfirmasi lewat WhatsApp',
-      distanceMeters: 1200,
-      distanceLabel: '1,2 km',
-      isMine: false,
-      mapPosition: Offset(0.74, 0.32),
-      ownerName: 'Dimas A.',
-      ownerContact: 'WhatsApp · 0856-9102-7741',
-    ),
-    const FoodOffer(
-      id: 'offer-4',
-      pinNumber: 4,
-      title: 'Nasi putih masih hangat',
-      category: FoodCategory.nasi,
-      condition: 'Baru dimasak',
-      deadlineLabel: '2 jam lagi',
-      description:
-          'Sisa nasi dari acara kecil, masih bersih dan layak. Bisa diambil di lantai 2.',
-      areaLabel: 'Kukusan Teknik, Depok',
-      pickupInstruction: 'Bawa wadah makan sendiri jika memungkinkan',
-      distanceMeters: 500,
-      distanceLabel: '500 m',
-      isMine: false,
-      mapPosition: Offset(0.30, 0.72),
-      ownerName: 'Himpunan Kos',
-      ownerContact: 'WhatsApp · 0819-4402-1190',
-    ),
-    const FoodOffer(
-      id: 'offer-5',
-      pinNumber: 5,
-      title: 'Apel merah 6 buah',
-      category: FoodCategory.buah,
-      condition: 'Segar & mulus',
-      deadlineLabel: '3 hari lagi',
-      description: 'Dibeli terlalu banyak, masih segar dan mulus semua.',
-      areaLabel: 'Danau UI / Beji',
-      pickupInstruction: 'Temui di gerbang kos dekat Danau UI',
-      distanceMeters: 950,
-      distanceLabel: '950 m',
-      isMine: false,
-      mapPosition: Offset(0.64, 0.62),
-      ownerName: 'Nanda K.',
-      ownerContact: 'WhatsApp · 0811-7762-9080',
-    ),
-    const FoodOffer(
-      id: 'offer-6',
-      pinNumber: 6,
-      title: 'Tempe orek buatan sendiri',
-      category: FoodCategory.lauk,
-      condition: 'Masak semalam',
-      deadlineLabel: 'Sampai besok',
-      description:
-          'Dimasak semalam, bungkus besar. Siap diambil kapan saja hari ini.',
-      areaLabel: 'Beji, Depok',
-      pickupInstruction: 'Hubungi lewat WhatsApp sebelum ke rumah',
-      distanceMeters: 0,
-      distanceLabel: '0 m (lokasi saya)',
-      isMine: true,
-      mapPosition: Offset(0.50, 0.48),
-      ownerName: 'Jane Doe',
-      ownerContact: 'WhatsApp · 0812-3456-7890',
-    ),
-  ];
-
-  final List<AppNotification> _notifications = <AppNotification>[
-    const AppNotification(
-      id: 'notif-1',
-      categoryLabel: 'Pengingat makanan',
-      title: 'Bayam segar mendekati perkiraan kedaluwarsa',
-      body: 'Perkiraan besok. Periksa kondisinya dan tentukan langkah berikutnya.',
-      timeLabel: 'Hari ini, 09.00',
-      foodName: 'Bayam segar',
-      isRead: false,
-      relatedFoodId: 'food-1',
-    ),
-    const AppNotification(
-      id: 'notif-2',
-      categoryLabel: 'Pengingat makanan',
-      title: 'Susu kedelai perlu diperhatikan',
-      body: 'Perkiraan 3 hari lagi. Simpan sesuai petunjuk pada kemasan.',
-      timeLabel: 'Hari ini, 09.00',
-      foodName: 'Susu kedelai',
-      isRead: false,
-      relatedFoodId: 'food-2',
-    ),
-    const AppNotification(
-      id: 'notif-3',
-      categoryLabel: 'Pengingat makanan',
-      title: 'Roti gandum mencapai perkiraan kedaluwarsa hari ini',
-      body:
-          'Periksa kondisi roti dan tentukan apakah masih layak dikonsumsi.',
-      timeLabel: 'Hari ini, 08.00',
-      foodName: 'Roti gandum',
-      isRead: true,
-      relatedFoodId: 'food-3',
-    ),
-  ];
-
+  TitikLaparRepository get repository => _repository;
+  ApiConfig get apiConfig => _apiConfig;
+  String? get authToken => _token;
+  int? get currentUserId => _userId;
   bool get isAuthenticated => _isAuthenticated;
+  bool get isLoading => _isLoading;
+  String? get errorMessage => _errorMessage;
   int get selectedTabIndex => _selectedTabIndex;
   String? get focusedOfferIdForMap => _focusedOfferIdForMap;
   UserProfile get profile => _profile;
 
   UnmodifiableListView<FoodItem> get foods => UnmodifiableListView(_foods);
+  UnmodifiableListView<SavedLocation> get locations =>
+      UnmodifiableListView(_locations);
+  UnmodifiableListView<FoodOffer> get offers => UnmodifiableListView(_offers);
+  UnmodifiableListView<MapPin> get mapPins => UnmodifiableListView(_mapPins);
+  UnmodifiableListView<AppNotification> get notifications =>
+      UnmodifiableListView(_notifications);
 
+  /// User's selected default location, or `null` if none is chosen.
+  SavedLocation? get defaultLocation {
+    final defId = _profile.defaultLocationId;
+    if (defId == null || defId.isEmpty) return null;
+    for (final loc in _locations) {
+      if (loc.id == defId) return loc;
+    }
+    return null;
+  }
+
+  /// Active pins grouped by identical 3-decimal public coordinates.
+  List<MapPinCluster> get clusteredMapPins => MapPinCluster.groupPins(_mapPins);
+
+  // Exact `TitikLapar/views.py` dashboard getters.
+  bool _needsAttention(FoodItem item) {
+    if (item.status != FoodStatus.stored && item.status != FoodStatus.offered) {
+      return false;
+    }
+    final days = item.daysUntilExpiration;
+    return days >= 0 && days <= 3;
+  }
+
+  int get storedCount =>
+      _foods.where((item) => item.status == FoodStatus.stored).length;
+
+  int get attentionCount => _foods.where(_needsAttention).length;
+
+  List<FoodItem> get attentionFoods {
+    final matching = _foods.where(_needsAttention).toList()
+      ..sort((a, b) {
+        final expCmp = a.expiresAt.compareTo(b.expiresAt);
+        return expCmp != 0 ? expCmp : a.id.compareTo(b.id);
+      });
+    return matching.take(3).toList(growable: false);
+  }
+
+  List<FoodOffer> get myActiveOffers {
+    final matching = _offers
+        .where((offer) => offer.isMine && offer.isActive && !offer.isExpired)
+        .toList()
+      ..sort((a, b) {
+        final expCmp = a.expirationDate.compareTo(b.expirationDate);
+        return expCmp != 0 ? expCmp : a.id.compareTo(b.id);
+      });
+    return matching.take(3).toList(growable: false);
+  }
+
+  int get sharedCount => _offers
+      .where((offer) => offer.isMine && offer.isActive && !offer.isExpired)
+      .length;
+
+  List<AppNotification> get quickNotifications =>
+      _notifications.where((item) => !item.isRead).take(3).toList(growable: false);
+
+  /// Active foods approaching expiry (`<= 3` days, including expired active foods).
   List<FoodItem> get urgentFoods => _foods
       .where(
         (item) =>
-            item.urgency == ExpiryUrgency.bahaya ||
-            item.urgency == ExpiryUrgency.mendesak,
+            item.status != FoodStatus.consumed &&
+            (item.urgency == ExpiryUrgency.bahaya ||
+                item.urgency == ExpiryUrgency.mendesak),
       )
       .toList(growable: false);
 
-  UnmodifiableListView<FoodOffer> get offers => UnmodifiableListView(_offers);
+  /// Foods eligible to be shared via `SharedPostForm` (`STORED` and not expired).
+  List<FoodItem> get shareableFoods => _foods
+      .where((item) => item.status == FoodStatus.stored && !item.isExpired)
+      .toList(growable: false);
 
   List<FoodOffer> get communityOffers =>
       _offers.where((offer) => !offer.isMine).toList(growable: false);
@@ -218,15 +182,232 @@ class AppState extends ChangeNotifier {
   List<FoodOffer> get myOffers =>
       _offers.where((offer) => offer.isMine).toList(growable: false);
 
-  UnmodifiableListView<AppNotification> get notifications =>
-      UnmodifiableListView(_notifications);
-
   int get unreadNotificationCount =>
       _notifications.where((item) => !item.isRead).length;
+
+  TitikLaparRepository _buildRepositoryForConfig(ApiConfig config) {
+    if (config.isLocalDemo) {
+      return LocalTitikLaparRepository();
+    }
+    final client = TitikApiClient(
+      client: _httpClient,
+      baseUrlProvider: () => _apiConfig.normalizedBaseUrl,
+      tokenProvider: () => _token,
+    );
+    return RemoteTitikLaparRepository(
+      apiClient: client,
+      currentUserIdProvider: () => _userId,
+    );
+  }
+
+  void _hydrateSyncFromLocal(LocalTitikLaparRepository local) {
+    _userId = local.currentUserId;
+    _profile = local.syncProfileSnapshot();
+    _foods = local.syncFoodsSnapshot();
+    _locations = local.syncLocationsSnapshot();
+    _offers = local.syncPostsSnapshot();
+    _mapPins = local.syncMapPinsSnapshot();
+    _notifications = local.syncNotificationsSnapshot();
+  }
+
+  void clearError() {
+    if (_errorMessage == null) return;
+    _errorMessage = null;
+    notifyListeners();
+  }
+
+  Future<T> _runTask<T>(Future<T> Function() action) async {
+    _isLoading = true;
+    _errorMessage = null;
+    notifyListeners();
+    try {
+      return await action();
+    } catch (err) {
+      _errorMessage = err.toString();
+      rethrow;
+    } finally {
+      _isLoading = false;
+      notifyListeners();
+    }
+  }
+
+  /// Switches between [ApiMode.localDemo] and [ApiMode.liveBackend], persisting config.
+  Future<void> switchConfig(ApiConfig newConfig) async {
+    if (_apiConfig == newConfig && _customRepository == null) return;
+    _apiConfig = newConfig;
+    if (_customRepository == null) {
+      _repository = _buildRepositoryForConfig(newConfig);
+    }
+    _token = null;
+    _userId = null;
+    _isAuthenticated = false;
+    _selectedTabIndex = 0;
+    _focusedOfferIdForMap = null;
+    _foods = <FoodItem>[];
+    _locations = <SavedLocation>[];
+    _offers = <FoodOffer>[];
+    _mapPins = <MapPin>[];
+    _notifications = <AppNotification>[];
+    _profile = const UserProfile();
+    _errorMessage = null;
+
+    await _sessionStorage.save(
+      SessionData(
+        mode: _apiConfig.mode,
+        baseUrl: _apiConfig.normalizedBaseUrl,
+      ),
+    );
+    notifyListeners();
+  }
+
+  /// Restores saved server config and DRF token session on app launch.
+  Future<bool> restoreSession() async {
+    final saved = await _sessionStorage.load();
+    _apiConfig = saved.apiConfig;
+    if (_customRepository == null) {
+      _repository = _buildRepositoryForConfig(_apiConfig);
+    }
+
+    if (_apiConfig.isLocalDemo) {
+      if (saved.hasToken) {
+        _token = saved.token;
+        _userId = saved.userId ?? 1;
+        _isAuthenticated = true;
+        if (_repository is LocalTitikLaparRepository) {
+          _hydrateSyncFromLocal(_repository as LocalTitikLaparRepository);
+        }
+        await loadAll();
+        return true;
+      }
+      notifyListeners();
+      return false;
+    }
+
+    if (!saved.hasToken) {
+      _isAuthenticated = false;
+      notifyListeners();
+      return false;
+    }
+
+    _token = saved.token;
+    _userId = saved.userId;
+    try {
+      await loadAll();
+      _isAuthenticated = true;
+      notifyListeners();
+      return true;
+    } catch (_) {
+      _token = null;
+      _userId = null;
+      _isAuthenticated = false;
+      await _sessionStorage.clearAuth();
+      notifyListeners();
+      return false;
+    }
+  }
+
+  /// Fetches profile, locations, foods, posts, pins, and notifications.
+  Future<void> loadAll() async {
+    await _runTask(() async {
+      final results = await Future.wait<dynamic>(<Future<dynamic>>[
+        _repository.getProfile(),
+        _repository.listLocations(),
+        _repository.listFoods(),
+        _repository.listPosts(),
+        _repository.getMapPins(),
+        _repository.listNotifications(),
+      ]);
+
+      final loadedProfile = results[0] as UserProfile;
+      final loadedLocations = results[1] as List<SavedLocation>;
+      final loadedFoods = results[2] as List<FoodItem>;
+      final loadedOffers = results[3] as List<FoodOffer>;
+      final loadedPins = results[4] as List<MapPin>;
+      final loadedNotifications = results[5] as List<AppNotification>;
+
+      _locations = loadedLocations;
+      _foods = loadedFoods;
+      _mapPins = loadedPins;
+      _notifications = loadedNotifications;
+
+      SavedLocation? defaultLoc;
+      if (loadedProfile.defaultLocationId != null) {
+        for (final loc in loadedLocations) {
+          if (loc.id == loadedProfile.defaultLocationId) {
+            defaultLoc = loc;
+            break;
+          }
+        }
+      }
+
+      _profile = loadedProfile.copyWith(
+        area: defaultLoc?.areaName ?? 'Belum memilih lokasi bawaan',
+        savedCount: loadedProfile.savedCount > 0
+            ? loadedProfile.savedCount
+            : loadedFoods
+                .where((f) => f.status == FoodStatus.consumed)
+                .length,
+        sharedCount: loadedProfile.sharedCount > 0
+            ? loadedProfile.sharedCount
+            : loadedOffers.where((o) => o.isMine).length,
+      );
+
+      _offers = _enrichOffers(loadedOffers, defaultLoc);
+    });
+  }
+
+  List<FoodOffer> _enrichOffers(
+    List<FoodOffer> rawOffers,
+    SavedLocation? origin,
+  ) {
+    final foodById = <String, FoodItem>{
+      for (final f in _foods) f.id: f,
+    };
+    return <FoodOffer>[
+      for (var i = 0; i < rawOffers.length; i++)
+        _enrichSingleOffer(
+          rawOffers[i],
+          pinNumber: i + 1,
+          foodById: foodById,
+          origin: origin,
+        ),
+    ];
+  }
+
+  FoodOffer _enrichSingleOffer(
+    FoodOffer offer, {
+    required int pinNumber,
+    required Map<String, FoodItem> foodById,
+    required SavedLocation? origin,
+  }) {
+    final ownedFood = foodById[offer.foodItemId];
+    double? dist = offer.distanceKm;
+    if (dist == null && origin != null) {
+      final (pubLat, pubLon) = publicCoordinates(offer.latitude, offer.longitude);
+      dist = distanceKm(origin.latitude, origin.longitude, pubLat, pubLon);
+    }
+    return offer.copyWith(
+      pinNumber: pinNumber,
+      category: ownedFood?.category ?? offer.category,
+      imageUrl: ownedFood != null && ownedFood.imageUrl.isNotEmpty
+          ? ownedFood.imageUrl
+          : offer.imageUrl,
+      distanceKm: dist,
+      clearDistanceKm: dist == null,
+      distanceLabel: dist != null ? formatDistance(dist) : offer.areaLabel,
+    );
+  }
 
   FoodItem? getFoodById(String id) {
     for (final item in _foods) {
       if (item.id == id) return item;
+    }
+    return null;
+  }
+
+  SavedLocation? getLocationById(String id) {
+    for (final loc in _locations) {
+      if (loc.id == id) return loc;
     }
     return null;
   }
@@ -236,17 +417,6 @@ class AppState extends ChangeNotifier {
       if (offer.id == id) return offer;
     }
     return null;
-  }
-
-  String _nextId(String prefix) {
-    _nextIdCounter += 1;
-    return '$prefix-$_nextIdCounter';
-  }
-
-  String _normalizeUsername(String raw) {
-    final trimmed = raw.trim();
-    if (trimmed.isEmpty) return _profile.username;
-    return trimmed.startsWith('@') ? trimmed : '@$trimmed';
   }
 
   void setTabIndex(int index) {
@@ -263,219 +433,485 @@ class AppState extends ChangeNotifier {
     notifyListeners();
   }
 
-  void login({
-    required String username,
-    required String password,
+  /// Exact mirror of `SharedPost/services.py:get_board_context` with 6/page pagination.
+  BoardOffersPage getBoardOffers({
+    String query = '',
+    FoodCategory? category,
+    bool mineOnly = false,
+    int? radiusKm,
+    String sortBy = 'nearest',
+    int page = 1,
   }) {
-    final cleanUsername = username.trim();
-    if (cleanUsername.isNotEmpty) {
-      _profile = _profile.copyWith(
-        username: _normalizeUsername(cleanUsername),
+    final origin = defaultLocation;
+    final hasOrigin = origin != null;
+    const allowedRadius = <int>{1, 2, 5, 10};
+    final effectiveRadiusKm =
+        hasOrigin && radiusKm != null && allowedRadius.contains(radiusKm)
+            ? radiusKm
+            : null;
+    final effectiveSort =
+        hasOrigin && sortBy == 'nearest' ? 'nearest' : 'newest';
+
+    final cleanQuery = query.trim().toLowerCase();
+    final filtered = <FoodOffer>[];
+
+    for (final offer in _offers) {
+      if (!offer.isActive || offer.isExpired) continue;
+      if (category != null && offer.category != category) continue;
+      if (cleanQuery.isNotEmpty) {
+        final inTitle = offer.title.toLowerCase().contains(cleanQuery);
+        final inArea = offer.areaLabel.toLowerCase().contains(cleanQuery);
+        if (!inTitle && !inArea) continue;
+      }
+
+      double? dist = offer.distanceKm;
+      if (hasOrigin) {
+        final (pubLat, pubLon) =
+            publicCoordinates(offer.latitude, offer.longitude);
+        dist = distanceKm(origin.latitude, origin.longitude, pubLat, pubLon);
+        if (effectiveRadiusKm != null && dist > effectiveRadiusKm) {
+          continue;
+        }
+      }
+
+      filtered.add(
+        offer.copyWith(
+          distanceKm: hasOrigin ? dist : null,
+          clearDistanceKm: !hasOrigin,
+          distanceLabel:
+              hasOrigin && dist != null ? formatDistance(dist) : offer.areaLabel,
+        ),
       );
     }
-    _isAuthenticated = true;
-    notifyListeners();
+
+    final allCount = filtered.length;
+    var scoped = mineOnly
+        ? filtered.where((offer) => offer.isMine).toList()
+        : filtered;
+
+    // Sort by newest first (`-created_at`), then stabilize nearest if requested.
+    scoped.sort((a, b) {
+      final createdCmp = b.createdAt.compareTo(a.createdAt);
+      return createdCmp != 0 ? createdCmp : b.id.compareTo(a.id);
+    });
+    if (effectiveSort == 'nearest' && hasOrigin) {
+      scoped.sort((a, b) {
+        final da = a.distanceKm ?? double.infinity;
+        final db = b.distanceKm ?? double.infinity;
+        return da.compareTo(db);
+      });
+    }
+
+    final safePage = page < 1 ? 1 : page;
+    final totalCount = scoped.length;
+    final maxVisible = math.min(safePage * offersPerPage, totalCount);
+    final shown = scoped.take(maxVisible).toList(growable: false);
+
+    return BoardOffersPage(
+      offers: shown,
+      totalCount: totalCount,
+      allCount: allCount,
+      visibleCount: shown.length,
+      pageNumber: safePage,
+      hasMore: shown.length < totalCount,
+      hasOrigin: hasOrigin,
+      effectiveRadiusKm: effectiveRadiusKm,
+      effectiveSortBy: effectiveSort,
+    );
   }
 
-  void register({
-    required String displayName,
+  Future<RegisterResult> register({
     required String username,
-    required String area,
-    required String whatsapp,
+    required String email,
+    required String password1,
+    required String password2,
+  }) async {
+    return _runTask(() async {
+      return _repository.register(
+        username: username,
+        email: email,
+        password1: password1,
+        password2: password2,
+      );
+    });
+  }
+
+  Future<AuthSessionResult> login({
+    required String username,
     required String password,
-  }) {
-    _profile = _profile.copyWith(
-      displayName: displayName.trim().isEmpty
-          ? _profile.displayName
-          : displayName.trim(),
-      username: _normalizeUsername(username),
-      area: area.trim().isEmpty ? _profile.area : area.trim(),
-      whatsapp: whatsapp.trim().isEmpty ? _profile.whatsapp : whatsapp.trim(),
-    );
-    _isAuthenticated = true;
-    notifyListeners();
+  }) async {
+    return _runTask(() async {
+      final session = await _repository.login(
+        username: username,
+        password: password,
+      );
+      _token = session.token;
+      _userId = session.userId;
+      _isAuthenticated = true;
+      await _sessionStorage.save(
+        SessionData(
+          token: session.token,
+          userId: session.userId,
+          username: session.username,
+          mode: _apiConfig.mode,
+          baseUrl: _apiConfig.normalizedBaseUrl,
+        ),
+      );
+      await _reloadQuietly();
+      return session;
+    });
   }
 
-  void enterPreview() {
-    _isAuthenticated = true;
-    notifyListeners();
-  }
-
-  void logout() {
-    _isAuthenticated = false;
-    _selectedTabIndex = 0;
-    _focusedOfferIdForMap = null;
-    notifyListeners();
-  }
-
-  FoodItem addFood({
-    required String name,
-    required FoodCategory category,
-    required DateTime purchasedAt,
-    DateTime? expiresAt,
-    bool isEstimated = false,
-    String notes = '',
-  }) {
-    final item = FoodItem(
-      id: _nextId('food'),
-      name: name.trim(),
-      category: category,
-      purchasedAt: purchasedAt,
-      expiresAt: expiresAt,
-      isEstimated: isEstimated,
-      notes: notes.trim(),
-    );
-    _foods.insert(0, item);
-    notifyListeners();
-    return item;
-  }
-
-  void updateFood(FoodItem updated) {
-    final idx = _foods.indexWhere((item) => item.id == updated.id);
-    if (idx == -1) return;
-    _foods[idx] = updated;
-    notifyListeners();
-  }
-
-  /// Removes a food item as consumed/saved and returns it for undo support.
-  FoodItem? consumeFood(String id) {
-    final idx = _foods.indexWhere((item) => item.id == id);
-    if (idx == -1) return null;
-    final removed = _foods.removeAt(idx);
-    _profile = _profile.copyWith(savedCount: _profile.savedCount + 1);
-    notifyListeners();
-    return removed;
-  }
-
-  /// Restores a previously consumed food item (e.g. from SnackBar Undo).
-  void restoreFood(FoodItem item, {int? index}) {
-    if (_foods.any((existing) => existing.id == item.id)) return;
-    final insertAt =
-        index != null ? index.clamp(0, _foods.length) : 0;
-    _foods.insert(insertAt, item);
-    _profile = _profile.copyWith(
-      savedCount: _profile.savedCount > 0 ? _profile.savedCount - 1 : 0,
-    );
-    notifyListeners();
-  }
-
-  FoodOffer createOffer({
-    required String title,
-    required FoodCategory category,
-    required String condition,
-    required String deadlineLabel,
-    required String description,
-    required String areaLabel,
-    String pickupInstruction = '',
-    String? sourceFoodId,
-  }) {
-    final nextPin = _offers.isEmpty
-        ? 1
-        : _offers
-                .map((offer) => offer.pinNumber)
-                .reduce((a, b) => a > b ? a : b) +
-            1;
-    final offer = FoodOffer(
-      id: _nextId('offer'),
-      pinNumber: nextPin,
-      title: title.trim(),
-      category: category,
-      condition: condition.trim().isEmpty ? 'Masih baik' : condition.trim(),
-      deadlineLabel:
-          deadlineLabel.trim().isEmpty ? 'Hari ini' : deadlineLabel.trim(),
-      description: description.trim(),
-      areaLabel: areaLabel.trim().isEmpty ? _profile.area : areaLabel.trim(),
-      pickupInstruction: pickupInstruction.trim().isEmpty
-          ? 'Konfirmasi melalui WhatsApp sebelum mengambil'
-          : pickupInstruction.trim(),
-      distanceMeters: 0,
-      distanceLabel: '0 m (lokasi saya)',
-      isMine: true,
-      mapPosition: const Offset(0.50, 0.48),
-      sourceFoodId: sourceFoodId,
-      ownerName: _profile.displayName,
-      ownerContact: '${_profile.contactLabel} · ${_profile.whatsapp}',
-    );
-    _offers.insert(0, offer);
-
-    if (sourceFoodId != null) {
-      final foodIdx = _foods.indexWhere((item) => item.id == sourceFoodId);
-      if (foodIdx != -1) {
-        _foods[foodIdx] = _foods[foodIdx].copyWith(isShared: true);
-      }
+  /// Enters the offline demo experience as the preloaded `nadia` account.
+  Future<void> enterPreview() async {
+    if (!_apiConfig.isLocalDemo) {
+      await switchConfig(const ApiConfig(mode: ApiMode.localDemo));
     }
-
-    _profile = _profile.copyWith(sharedCount: _profile.sharedCount + 1);
-    notifyListeners();
-    return offer;
-  }
-
-  void updateOffer(FoodOffer updated) {
-    final idx = _offers.indexWhere((offer) => offer.id == updated.id);
-    if (idx == -1) return;
-    _offers[idx] = updated;
-    notifyListeners();
-  }
-
-  void claimOffer(String offerId) {
-    final idx = _offers.indexWhere((offer) => offer.id == offerId);
-    if (idx == -1 || _offers[idx].isClaimed) return;
-    _offers[idx] = _offers[idx].copyWith(isClaimed: true);
-    _profile = _profile.copyWith(savedCount: _profile.savedCount + 1);
-    notifyListeners();
-  }
-
-  void markOfferPickedUp(String offerId) {
-    final idx = _offers.indexWhere((offer) => offer.id == offerId);
-    if (idx == -1) return;
-    _offers[idx] = _offers[idx].copyWith(
-      isClaimed: true,
-      isPickedUp: true,
+    _token = 'local-demo-token-1';
+    _userId = 1;
+    _isAuthenticated = true;
+    if (_repository is LocalTitikLaparRepository) {
+      _hydrateSyncFromLocal(_repository as LocalTitikLaparRepository);
+    }
+    await _sessionStorage.save(
+      SessionData(
+        token: _token,
+        userId: _userId,
+        username: _profile.username,
+        mode: _apiConfig.mode,
+        baseUrl: _apiConfig.normalizedBaseUrl,
+      ),
     );
     notifyListeners();
   }
 
-  void deleteOffer(String offerId) {
-    final idx = _offers.indexWhere((offer) => offer.id == offerId);
-    if (idx == -1) return;
-    final removed = _offers.removeAt(idx);
-    if (removed.sourceFoodId != null) {
-      final foodIdx =
-          _foods.indexWhere((item) => item.id == removed.sourceFoodId);
-      if (foodIdx != -1) {
-        _foods[foodIdx] = _foods[foodIdx].copyWith(isShared: false);
+  Future<void> logout() async {
+    try {
+      if (_isAuthenticated) {
+        await _repository.logout();
       }
-    }
-    if (_focusedOfferIdForMap == offerId) {
+    } catch (_) {
+      // Clear local session regardless of network errors during logout.
+    } finally {
+      _token = null;
+      _userId = null;
+      _isAuthenticated = false;
+      _selectedTabIndex = 0;
       _focusedOfferIdForMap = null;
-    }
-    notifyListeners();
-  }
-
-  void markNotificationRead(String notificationId) {
-    final idx =
-        _notifications.indexWhere((item) => item.id == notificationId);
-    if (idx == -1 || _notifications[idx].isRead) return;
-    _notifications[idx] = _notifications[idx].copyWith(isRead: true);
-    notifyListeners();
-  }
-
-  void markAllNotificationsRead() {
-    var changed = false;
-    for (var i = 0; i < _notifications.length; i++) {
-      if (!_notifications[i].isRead) {
-        _notifications[i] = _notifications[i].copyWith(isRead: true);
-        changed = true;
-      }
-    }
-    if (changed) {
+      await _sessionStorage.clearAuth();
       notifyListeners();
     }
   }
 
-  void updateProfile(UserProfile updated) {
-    _profile = updated;
-    notifyListeners();
+  Future<void> deleteAccount({
+    required String password,
+    required bool confirm,
+  }) async {
+    await _runTask(() async {
+      await _repository.deleteAccount(password: password, confirm: confirm);
+      _token = null;
+      _userId = null;
+      _isAuthenticated = false;
+      _selectedTabIndex = 0;
+      _focusedOfferIdForMap = null;
+      _foods = <FoodItem>[];
+      _locations = <SavedLocation>[];
+      _offers = <FoodOffer>[];
+      _mapPins = <MapPin>[];
+      _notifications = <AppNotification>[];
+      _profile = const UserProfile();
+      await _sessionStorage.clearAuth();
+    });
+  }
+
+  Future<void> _reloadQuietly() async {
+    final results = await Future.wait<dynamic>(<Future<dynamic>>[
+      _repository.getProfile(),
+      _repository.listLocations(),
+      _repository.listFoods(),
+      _repository.listPosts(),
+      _repository.getMapPins(),
+      _repository.listNotifications(),
+    ]);
+    final loadedProfile = results[0] as UserProfile;
+    _locations = results[1] as List<SavedLocation>;
+    _foods = results[2] as List<FoodItem>;
+    final loadedOffers = results[3] as List<FoodOffer>;
+    _mapPins = results[4] as List<MapPin>;
+    _notifications = results[5] as List<AppNotification>;
+
+    SavedLocation? defLoc;
+    if (loadedProfile.defaultLocationId != null) {
+      defLoc = getLocationById(loadedProfile.defaultLocationId!);
+    }
+    _profile = loadedProfile.copyWith(
+      area: defLoc?.areaName ?? 'Belum memilih lokasi bawaan',
+    );
+    _offers = _enrichOffers(loadedOffers, defLoc);
+  }
+
+  Future<void> refreshFoods({String? search, String? ordering}) async {
+    await _runTask(() async {
+      _foods = await _repository.listFoods(search: search, ordering: ordering);
+    });
+  }
+
+  Future<FoodItem> addFood({
+    required String name,
+    required FoodCategory category,
+    DateTime? purchasedAt,
+    DateTime? expiresAt,
+    String imageUrl = '',
+    String notes = '',
+    bool isEstimated = false,
+  }) async {
+    return _runTask(() async {
+      final created = await _repository.createFood(
+        name: name,
+        category: category,
+        purchaseDate: purchasedAt,
+        expirationDate: expiresAt,
+        imageUrl: imageUrl,
+        notes: notes,
+        isEstimated: isEstimated,
+      );
+      _foods = <FoodItem>[created, ..._foods];
+      _notifications = await _repository.listNotifications();
+      return created;
+    });
+  }
+
+  Future<FoodItem> updateFood(FoodItem updated) async {
+    return _runTask(() async {
+      final saved = await _repository.updateFood(
+        updated.id,
+        name: updated.name,
+        category: updated.category,
+        purchaseDate: updated.purchasedAt,
+        expirationDate: updated.expiresAt,
+        imageUrl: updated.imageUrl,
+        notes: updated.notes,
+        isEstimated: updated.isEstimated,
+      );
+      await _reloadQuietly();
+      return saved;
+    });
+  }
+
+  Future<FoodItem> changeFoodStatus(String id, FoodStatus status) async {
+    return _runTask(() async {
+      final saved = await _repository.changeFoodStatus(id, status);
+      await _reloadQuietly();
+      return saved;
+    });
+  }
+
+  Future<FoodItem?> consumeFood(String id) async {
+    return changeFoodStatus(id, FoodStatus.consumed);
+  }
+
+  Future<void> deleteFood(String id) async {
+    await _runTask(() async {
+      await _repository.deleteFood(id);
+      await _reloadQuietly();
+    });
+  }
+
+  Future<void> refreshLocations({String? search}) async {
+    await _runTask(() async {
+      _locations = await _repository.listLocations(search: search);
+    });
+  }
+
+  Future<SavedLocation> createLocation({
+    required String areaName,
+    required double latitude,
+    required double longitude,
+    bool makeDefault = false,
+  }) async {
+    return _runTask(() async {
+      final created = await _repository.createLocation(
+        areaName: areaName,
+        latitude: latitude,
+        longitude: longitude,
+      );
+      if (makeDefault) {
+        await _repository.setDefaultLocation(created.id);
+      }
+      await _reloadQuietly();
+      return created;
+    });
+  }
+
+  Future<SavedLocation> updateLocation(
+    String id, {
+    required String areaName,
+    required double latitude,
+    required double longitude,
+    bool makeDefault = false,
+  }) async {
+    return _runTask(() async {
+      final updated = await _repository.updateLocation(
+        id,
+        areaName: areaName,
+        latitude: latitude,
+        longitude: longitude,
+      );
+      if (makeDefault) {
+        await _repository.setDefaultLocation(updated.id);
+      }
+      await _reloadQuietly();
+      return updated;
+    });
+  }
+
+  Future<void> deleteLocation(String id) async {
+    await _runTask(() async {
+      await _repository.deleteLocation(id);
+      await _reloadQuietly();
+    });
+  }
+
+  Future<void> setDefaultLocation(String locationId) async {
+    await _runTask(() async {
+      await _repository.setDefaultLocation(locationId);
+      await _reloadQuietly();
+    });
+  }
+
+  Future<void> refreshMapPins() async {
+    await _runTask(() async {
+      _mapPins = await _repository.getMapPins();
+    });
+  }
+
+  Future<List<GeocodingCandidate>> searchAddress(String query) {
+    return _nominatimService.search(
+      query,
+      offlineFallback: _apiConfig.isLocalDemo,
+    );
+  }
+
+  Future<void> refreshPosts({
+    String? search,
+    FoodCategory? category,
+    bool mineOnly = false,
+    String? ordering,
+  }) async {
+    await _runTask(() async {
+      final posts = await _repository.listPosts(
+        search: search,
+        category: category,
+        mineOnly: mineOnly,
+        ordering: ordering,
+      );
+      _offers = _enrichOffers(posts, defaultLocation);
+    });
+  }
+
+  Future<FoodOffer> createOffer({
+    required String foodItemId,
+    required String locationId,
+    required String description,
+  }) async {
+    return _runTask(() async {
+      final created = await _repository.createPost(
+        foodItemId: foodItemId,
+        locationId: locationId,
+        description: description,
+      );
+      await _reloadQuietly();
+      return getOfferById(created.id) ?? created;
+    });
+  }
+
+  Future<FoodOffer> updateOffer(
+    String id, {
+    required String locationId,
+    required String description,
+  }) async {
+    return _runTask(() async {
+      final updated = await _repository.updatePost(
+        id,
+        locationId: locationId,
+        description: description,
+      );
+      await _reloadQuietly();
+      return getOfferById(updated.id) ?? updated;
+    });
+  }
+
+  Future<void> deleteOffer(String id) async {
+    await _runTask(() async {
+      await _repository.deletePost(id);
+      if (_focusedOfferIdForMap == id) {
+        _focusedOfferIdForMap = null;
+      }
+      await _reloadQuietly();
+    });
+  }
+
+  Future<FoodOffer> completeOffer(String id) async {
+    return _runTask(() async {
+      final completed = await _repository.completePost(id);
+      if (_focusedOfferIdForMap == id) {
+        _focusedOfferIdForMap = null;
+      }
+      await _reloadQuietly();
+      return completed;
+    });
+  }
+
+  Future<DonorContact> getDonorContact(int userId) {
+    return _repository.getDonorContact(userId);
+  }
+
+  Future<void> refreshNotifications() async {
+    await _runTask(() async {
+      await _repository.refreshNotifications();
+      _notifications = await _repository.listNotifications();
+    });
+  }
+
+  Future<AppNotification> markNotificationRead(String notificationId) async {
+    return _runTask(() async {
+      final updated = await _repository.markNotificationRead(notificationId);
+      final idx = _notifications.indexWhere((n) => n.id == notificationId);
+      if (idx != -1) {
+        final copy = List<AppNotification>.from(_notifications);
+        copy[idx] = updated;
+        _notifications = copy;
+      }
+      return updated;
+    });
+  }
+
+  Future<void> markAllNotificationsRead() async {
+    await _runTask(() async {
+      final unread = _notifications.where((n) => !n.isRead).toList();
+      for (final item in unread) {
+        await _repository.markNotificationRead(item.id);
+      }
+      _notifications = await _repository.listNotifications();
+    });
+  }
+
+  Future<UserProfile> updateProfile({
+    required String email,
+    required String whatsappNumber,
+    required String lineId,
+    String? defaultLocationId,
+  }) async {
+    return _runTask(() async {
+      final updated = await _repository.updateProfile(
+        email: email,
+        whatsappNumber: whatsappNumber,
+        lineId: lineId,
+        defaultLocationId: defaultLocationId,
+      );
+      await _reloadQuietly();
+      return updated;
+    });
   }
 
   void toggleReminders(bool enabled) {

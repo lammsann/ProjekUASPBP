@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
 import 'app_routes.dart';
@@ -8,14 +10,17 @@ import 'screens/auth/register_screen.dart';
 import 'screens/home/home_screen.dart';
 import 'screens/inventory/makananku_screen.dart';
 import 'screens/inventory/tambah_makanan_screen.dart';
+import 'screens/location/lokasi_tersimpan_screen.dart';
 import 'screens/map/peta_berbagi_screen.dart';
 import 'screens/notifications/notifikasi_screen.dart';
 import 'screens/onboarding/onboarding_screen.dart';
 import 'screens/profile/edit_profil_screen.dart';
 import 'screens/profile/profil_screen.dart';
+import 'screens/profile/server_settings_sheet.dart';
 import 'screens/sharing/buat_penawaran_screen.dart';
 import 'screens/sharing/detail_penawaran_screen.dart';
 import 'screens/sharing/papan_berbagi_screen.dart';
+import 'services/session_storage.dart';
 import 'state/app_state.dart';
 import 'theme/app_colors.dart';
 import 'theme/app_theme.dart';
@@ -32,10 +37,12 @@ class TitikLaparApp extends StatefulWidget {
     super.key,
     this.initialState,
     this.skipOnboarding = false,
+    this.restoreOnInit = true,
   });
 
   final AppState? initialState;
   final bool skipOnboarding;
+  final bool restoreOnInit;
 
   @override
   State<TitikLaparApp> createState() => _TitikLaparAppState();
@@ -54,7 +61,23 @@ class _TitikLaparAppState extends State<TitikLaparApp> {
     super.initState();
     _ownsState = widget.initialState == null;
     _ownedState = widget.initialState ??
-        AppState(startAuthenticated: widget.skipOnboarding);
+        AppState(
+          startAuthenticated: widget.skipOnboarding,
+          sessionStorage: widget.restoreOnInit
+              ? PrefsSessionStorage()
+              : MemorySessionStorage(),
+        );
+    if (_ownsState && widget.restoreOnInit && !widget.skipOnboarding) {
+      unawaited(_restoreSessionSafely());
+    }
+  }
+
+  Future<void> _restoreSessionSafely() async {
+    try {
+      await _ownedState.restoreSession();
+    } catch (_) {
+      // Ignore storage plugin failures in headless widget tests.
+    }
   }
 
   @override
@@ -82,21 +105,47 @@ class _TitikLaparAppState extends State<TitikLaparApp> {
     });
   }
 
+  void _openLocations() {
+    _pushPage(
+      const LokasiTersimpanScreen(),
+      routeName: AppRoutes.locations,
+    );
+  }
+
+  void _openEditProfile() {
+    _pushPage(
+      EditProfilScreen(onOpenLocations: _openLocations),
+      routeName: AppRoutes.editProfile,
+    );
+  }
+
+  void _openFoodDetail(FoodItem food) {
+    final navContext = _navigatorKey.currentContext;
+    if (navContext == null) return;
+    unawaited(showFoodDetailSheet(navContext, food, _buildCallbacks()));
+  }
+
+  void _openServerSettings() {
+    final navContext = _navigatorKey.currentContext;
+    if (navContext == null) return;
+    unawaited(showServerSettingsSheet(navContext));
+  }
+
   void _openOnboardingFromApp() {
     _pushPage(
       OnboardingScreen(
         onRegister: () {
-          _appState.logout();
+          unawaited(_appState.logout());
           _nav?.popUntil((route) => route.isFirst);
           _setAuthStep(_AuthFlowStep.register);
         },
         onLogin: () {
-          _appState.logout();
+          unawaited(_appState.logout());
           _nav?.popUntil((route) => route.isFirst);
           _setAuthStep(_AuthFlowStep.login);
         },
-        onPreview: () {
-          _appState.enterPreview();
+        onPreview: () async {
+          await _appState.enterPreview();
           _nav?.popUntil((route) => route.isFirst);
         },
       ),
@@ -110,16 +159,20 @@ class _TitikLaparAppState extends State<TitikLaparApp> {
         const TambahMakananScreen(),
         routeName: AppRoutes.addFood,
       ),
+      onOpenFoodDetail: _openFoodDetail,
       onEditFood: (FoodItem food) => _pushPage(
         TambahMakananScreen(initialItem: food),
         routeName: AppRoutes.editFood,
       ),
       onShareFood: (FoodItem food) => _pushPage(
-        BuatPenawaranScreen(preselectedFoodId: food.id),
+        BuatPenawaranScreen(
+          preselectedFoodId: food.id,
+          onOpenLocations: _openLocations,
+        ),
         routeName: AppRoutes.createOffer,
       ),
       onOpenCreateOffer: () => _pushPage(
-        const BuatPenawaranScreen(),
+        BuatPenawaranScreen(onOpenLocations: _openLocations),
         routeName: AppRoutes.createOffer,
       ),
       onOpenOfferDetail: (FoodOffer offer) => _pushPage(
@@ -130,7 +183,10 @@ class _TitikLaparAppState extends State<TitikLaparApp> {
             _appState.focusOfferOnMap(offerId, switchToMapTab: true);
           },
           onEditOffer: (FoodOffer target) => _pushPage(
-            BuatPenawaranScreen(initialOffer: target),
+            BuatPenawaranScreen(
+              initialOffer: target,
+              onOpenLocations: _openLocations,
+            ),
             routeName: AppRoutes.createOffer,
           ),
         ),
@@ -140,12 +196,15 @@ class _TitikLaparAppState extends State<TitikLaparApp> {
         _nav?.popUntil((route) => route.isFirst);
         _appState.focusOfferOnMap(offerId, switchToMapTab: true);
       },
+      onOpenLocations: _openLocations,
       onOpenNotifications: () => _pushPage(
         NotifikasiScreen(
           onOpenInventory: () {
             _nav?.popUntil((route) => route.isFirst);
             _appState.setTabIndex(1);
           },
+          onOpenFoodDetail: _openFoodDetail,
+          onOpenEditProfile: _openEditProfile,
         ),
         routeName: AppRoutes.notifications,
       ),
@@ -153,10 +212,12 @@ class _TitikLaparAppState extends State<TitikLaparApp> {
         ProfilScreen(callbacks: _buildCallbacks()),
         routeName: AppRoutes.profile,
       ),
-      onOpenEditProfile: () => _pushPage(
-        const EditProfilScreen(),
-        routeName: AppRoutes.editProfile,
-      ),
+      onOpenEditProfile: _openEditProfile,
+      onOpenServerSettings: _openServerSettings,
+      onDeleteAccountDone: () {
+        _nav?.popUntil((route) => route.isFirst);
+        _setAuthStep(_AuthFlowStep.login);
+      },
       onOpenOnboarding: _openOnboardingFromApp,
       onOpenLogin: () {
         _nav?.popUntil((route) => route.isFirst);
@@ -166,8 +227,8 @@ class _TitikLaparAppState extends State<TitikLaparApp> {
         _nav?.popUntil((route) => route.isFirst);
         _setAuthStep(_AuthFlowStep.register);
       },
-      onEnterApp: () {
-        _appState.enterPreview();
+      onEnterApp: () async {
+        await _appState.enterPreview();
         _nav?.popUntil((route) => route.isFirst);
       },
     );
@@ -195,7 +256,7 @@ class _TitikLaparAppState extends State<TitikLaparApp> {
   }
 
   Widget _buildRootScreen(TitikRouteCallbacks callbacks) {
-    if (_appState.isAuthenticated || widget.skipOnboarding) {
+    if (_appState.isAuthenticated) {
       return MainShell(callbacks: callbacks);
     }
 
@@ -203,7 +264,7 @@ class _TitikLaparAppState extends State<TitikLaparApp> {
       _AuthFlowStep.onboarding => OnboardingScreen(
           onRegister: () => _setAuthStep(_AuthFlowStep.register),
           onLogin: () => _setAuthStep(_AuthFlowStep.login),
-          onPreview: _appState.enterPreview,
+          onPreview: () => _appState.enterPreview(),
         ),
       _AuthFlowStep.login => LoginScreen(
           onLoginSuccess: () => setState(() {}),

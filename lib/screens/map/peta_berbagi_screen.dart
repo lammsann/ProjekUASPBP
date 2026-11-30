@@ -1,7 +1,10 @@
+import 'dart:math' as math;
+
 import 'package:flutter/material.dart';
 
 import '../../app_routes.dart';
 import '../../models/food_offer.dart';
+import '../../models/saved_location.dart';
 import '../../state/app_state.dart';
 import '../../theme/app_colors.dart';
 import '../../theme/app_spacing.dart';
@@ -9,8 +12,10 @@ import '../../theme/app_theme.dart';
 import '../../widgets/editorial_card.dart';
 import '../../widgets/food_artwork.dart';
 import '../../widgets/status_badge.dart';
+import '../location/lokasi_tersimpan_screen.dart';
+import '../sharing/detail_penawaran_screen.dart';
 
-/// Interactive neighborhood food-sharing map centered on Kukusan/Beji/UI Depok.
+/// Interactive neighborhood sharing map backed by 3-decimal clustered [MapPin]s.
 class PetaBerbagiScreen extends StatefulWidget {
   const PetaBerbagiScreen({
     super.key,
@@ -26,45 +31,22 @@ class PetaBerbagiScreen extends StatefulWidget {
 class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
   static const double _mapCanvasWidth = 860;
   static const double _mapCanvasHeight = 860;
-  static const List<int> _radiusOptions = <int>[500, 1000, 2000, 5000];
+  static const double _fallbackLat = -6.366000;
+  static const double _fallbackLon = 106.818000;
 
   final TransformationController _mapController = TransformationController();
-  final TextEditingController _searchController = TextEditingController();
 
-  String _searchQuery = '';
-  int _radiusMeters = 2000;
-  String? _selectedOfferId;
+  String? _selectedClusterKey;
+  int _selectedPinIndex = 0;
   String? _lastHandledFocusId;
+  bool _unavailableBannerDismissed = false;
   bool _initialCentered = false;
+  bool _isRefreshing = false;
 
   @override
   void dispose() {
     _mapController.dispose();
-    _searchController.dispose();
     super.dispose();
-  }
-
-  @override
-  void didChangeDependencies() {
-    super.didChangeDependencies();
-    final appState = AppStateScope.of(context);
-    final focusedId = appState.focusedOfferIdForMap;
-
-    if (focusedId != null && focusedId != _lastHandledFocusId) {
-      _lastHandledFocusId = focusedId;
-      final target = appState.getOfferById(focusedId);
-      if (target != null) {
-        _selectedOfferId = target.id;
-        if (!target.isMine && target.distanceMeters > _radiusMeters) {
-          _radiusMeters = 5000;
-        }
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            _centerOnNormalizedPoint(target.mapPosition);
-          }
-        });
-      }
-    }
   }
 
   void _centerOnNormalizedPoint(Offset normalized) {
@@ -78,7 +60,7 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
     final targetY = normalized.dy * _mapCanvasHeight;
 
     final tx = (viewportSize.width / 2) - (targetX * scale);
-    final ty = (viewportSize.height * 0.44) - (targetY * scale);
+    final ty = (viewportSize.height * 0.42) - (targetY * scale);
 
     final minTx = viewportSize.width - (_mapCanvasWidth * scale);
     final minTy = viewportSize.height - (_mapCanvasHeight * scale);
@@ -91,130 +73,166 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
       ..scaleByDouble(scale, scale, 1, 1);
   }
 
-  String _formatRadius(int meters) {
-    if (meters < 1000) return '$meters m';
-    final km = meters ~/ 1000;
-    return '$km km';
+  void _openLocations() {
+    if (widget.callbacks.onOpenLocations != null) {
+      widget.callbacks.onOpenLocations!();
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => const LokasiTersimpanScreen(),
+      ),
+    );
   }
 
-  List<FoodOffer> _filteredOffers(List<FoodOffer> offers) {
-    final query = _searchQuery.trim().toLowerCase();
-    return offers.where((offer) {
-      if (!offer.isMine && offer.distanceMeters > _radiusMeters) return false;
-      if (query.isNotEmpty) {
-        final haystack =
-            '${offer.title} ${offer.areaLabel} ${offer.description} ${offer.category.label}'
-                .toLowerCase();
-        if (!haystack.contains(query)) return false;
-      }
-      return true;
-    }).toList(growable: false);
-  }
+  void _openPinDetail(AppState appState, MapPin pin) {
+    final offer = appState.getOfferById(pin.id) ??
+        FoodOffer(
+          id: pin.id,
+          foodItemId: pin.id,
+          title: pin.title,
+          category: pin.foodCategory,
+          expirationDate: DateTime.now().add(const Duration(days: 1)),
+          areaLabel: pin.areaName,
+          latitude: pin.latitude,
+          longitude: pin.longitude,
+          description: pin.description,
+          imageUrl: pin.photoUrl ?? '',
+          distanceKm: pin.distanceKm,
+        );
 
-  Future<void> _showRadiusSheet() async {
-    final selected = await showModalBottomSheet<int>(
-      context: context,
-      backgroundColor: AppColors.surface,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(
-          top: Radius.circular(AppSpacing.radiusXl),
+    if (widget.callbacks.onOpenOfferDetail != null) {
+      widget.callbacks.onOpenOfferDetail!(offer);
+      return;
+    }
+
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => DetailPenawaranScreen(
+          offerId: offer.id,
+          onLihatLokasi: (id) {
+            Navigator.of(context).popUntil((r) => r.isFirst);
+            AppStateScope.read(context).focusOfferOnMap(id, switchToMapTab: true);
+          },
         ),
       ),
-      builder: (sheetContext) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(
-              AppSpacing.xl,
-              AppSpacing.lg,
-              AppSpacing.xl,
-              AppSpacing.xl,
-            ),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
-                Text(
-                  'Radius peta berbagi',
-                  style: AppTheme.editorialStyle(
-                    fontSize: 20,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.md),
-                ..._radiusOptions.map((meters) {
-                  final isSelected = meters == _radiusMeters;
-                  return ListTile(
-                    contentPadding: const EdgeInsets.symmetric(
-                      horizontal: AppSpacing.sm,
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-                    ),
-                    tileColor: isSelected ? AppColors.tealTint : null,
-                    leading: Icon(
-                      Icons.radar_rounded,
-                      color:
-                          isSelected ? AppColors.teal : AppColors.textSecondary,
-                    ),
-                    title: Text(
-                      _formatRadius(meters),
-                      style: AppTheme.bodyStyle(
-                        fontSize: 15,
-                        fontWeight:
-                            isSelected ? FontWeight.w600 : FontWeight.w500,
-                      ),
-                    ),
-                    trailing: isSelected
-                        ? const Icon(
-                            Icons.check_circle_rounded,
-                            color: AppColors.teal,
-                          )
-                        : null,
-                    onTap: () => Navigator.of(sheetContext).pop(meters),
-                  );
-                }),
-              ],
-            ),
+    );
+  }
+
+  Future<void> _refreshPins(AppState appState) async {
+    setState(() => _isRefreshing = true);
+    try {
+      await appState.refreshMapPins();
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('Gagal menyegarkan pin peta. Coba lagi sebentar.'),
           ),
         );
-      },
-    );
-
-    if (selected != null && mounted) {
-      setState(() => _radiusMeters = selected);
+    } finally {
+      if (mounted) {
+        setState(() => _isRefreshing = false);
+      }
     }
   }
 
   void _showPrivacyInfo() {
-    ScaffoldMessenger.of(context).showSnackBar(
-      const SnackBar(
-        content: Text(
-          'Privasi terjaga: pin peta hanya menampilkan area umum (radius sekitar kos/kampus), bukan alamat rumah.',
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Privasi terjaga: pin peta dibulatkan ke 3 angka desimal (area umum), bukan alamat lengkap.',
+          ),
         ),
-      ),
-    );
+      );
+  }
+
+  (MapPinCluster? cluster, int pinIndex) _findPinInClusters(
+    List<MapPinCluster> clusters,
+    String pinId,
+  ) {
+    for (final cluster in clusters) {
+      for (var i = 0; i < cluster.pins.length; i++) {
+        if (cluster.pins[i].id == pinId) {
+          return (cluster, i);
+        }
+      }
+    }
+    return (null, 0);
   }
 
   @override
   Widget build(BuildContext context) {
     final appState = AppStateScope.of(context);
-    final visibleOffers = _filteredOffers(appState.offers);
+    final clusters = appState.clusteredMapPins;
+    final defaultLoc = appState.defaultLocation;
+    final centerLat = defaultLoc?.latitude ?? _fallbackLat;
+    final centerLon = defaultLoc?.longitude ?? _fallbackLon;
+    final centerLabel = defaultLoc?.areaName ?? 'Area Depok';
 
-    FoodOffer? selectedOffer;
-    if (visibleOffers.isNotEmpty) {
-      selectedOffer = visibleOffers.firstWhere(
-        (offer) => offer.id == _selectedOfferId,
-        orElse: () => visibleOffers.first,
+    final projection = _MapProjection.fromClusters(
+      clusters: clusters,
+      centerLat: centerLat,
+      centerLon: centerLon,
+    );
+    final centerNormalized = projection.project(centerLat, centerLon);
+
+    // Handle focusedOfferIdForMap selection & availability.
+    final focusedId = appState.focusedOfferIdForMap;
+    var showUnavailableBanner = false;
+
+    if (focusedId == null) {
+      _lastHandledFocusId = null;
+      _unavailableBannerDismissed = false;
+    } else {
+      final (matchedCluster, matchedIdx) =
+          _findPinInClusters(clusters, focusedId);
+      if (matchedCluster != null) {
+        if (focusedId != _lastHandledFocusId) {
+          _lastHandledFocusId = focusedId;
+          _selectedClusterKey = matchedCluster.clusterKey;
+          _selectedPinIndex = matchedIdx;
+          _unavailableBannerDismissed = false;
+          final targetPos = projection.project(
+            matchedCluster.latitude,
+            matchedCluster.longitude,
+          );
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              _centerOnNormalizedPoint(targetPos);
+            }
+          });
+        }
+      } else {
+        if (focusedId != _lastHandledFocusId) {
+          _lastHandledFocusId = focusedId;
+          _unavailableBannerDismissed = false;
+        }
+        showUnavailableBanner = !_unavailableBannerDismissed;
+      }
+    }
+
+    MapPinCluster? selectedCluster;
+    if (clusters.isNotEmpty) {
+      selectedCluster = clusters.firstWhere(
+        (c) => c.clusterKey == _selectedClusterKey,
+        orElse: () => clusters.first,
       );
-      _selectedOfferId = selectedOffer.id;
+      _selectedClusterKey = selectedCluster.clusterKey;
+      if (_selectedPinIndex >= selectedCluster.pins.length) {
+        _selectedPinIndex = 0;
+      }
     }
 
     if (!_initialCentered) {
       _initialCentered = true;
-      final anchor = selectedOffer?.mapPosition ?? const Offset(0.48, 0.48);
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
-          _centerOnNormalizedPoint(anchor);
+          _centerOnNormalizedPoint(centerNormalized);
         }
       });
     }
@@ -229,7 +247,7 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
               constrained: false,
               boundaryMargin: const EdgeInsets.all(48),
               minScale: 0.75,
-              maxScale: 2.6,
+              maxScale: 2.8,
               child: SizedBox(
                 width: _mapCanvasWidth,
                 height: _mapCanvasHeight,
@@ -238,56 +256,75 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
                     CustomPaint(
                       size: const Size(_mapCanvasWidth, _mapCanvasHeight),
                       painter: _DepokNeighborhoodMapPainter(
-                        radiusMeters: _radiusMeters,
+                        centerNormalized: centerNormalized,
                       ),
                     ),
-                    // User general area marker
+                    // User's defaultLocation (or fallback Area Depok) center marker
                     Positioned(
-                      left: _mapCanvasWidth * 0.50 - 10,
-                      top: _mapCanvasHeight * 0.48 - 10,
+                      left: centerNormalized.dx * _mapCanvasWidth - 11,
+                      top: centerNormalized.dy * _mapCanvasHeight - 11,
                       child: IgnorePointer(
-                        child: Container(
-                          width: 20,
-                          height: 20,
-                          decoration: BoxDecoration(
-                            color: AppColors.lime,
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: AppColors.tealDeep,
-                              width: 2.5,
+                        child: Tooltip(
+                          message: 'Pusat: $centerLabel',
+                          child: Container(
+                            width: 22,
+                            height: 22,
+                            decoration: BoxDecoration(
+                              color: AppColors.lime,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: AppColors.tealDeep,
+                                width: 2.5,
+                              ),
+                              boxShadow: AppColors.cardShadow,
                             ),
-                            boxShadow: AppColors.cardShadow,
                           ),
                         ),
                       ),
                     ),
-                    ...visibleOffers.map((offer) {
-                      final isSelected = selectedOffer?.id == offer.id;
-                      final left = offer.mapPosition.dx * _mapCanvasWidth;
-                      final top = offer.mapPosition.dy * _mapCanvasHeight;
-                      return Positioned(
-                        left: left - (isSelected ? 26 : 20),
-                        top: top - (isSelected ? 26 : 20),
-                        child: _MapOfferPin(
-                          offer: offer,
-                          selected: isSelected,
-                          onTap: () {
-                            setState(() {
-                              _selectedOfferId = offer.id;
-                              _lastHandledFocusId = offer.id;
-                            });
-                            appState.focusOfferOnMap(offer.id);
-                          },
-                        ),
-                      );
-                    }),
+                    // Clustered public map pins
+                    for (var i = 0; i < clusters.length; i++)
+                      Builder(
+                        builder: (context) {
+                          final cluster = clusters[i];
+                          final isSelected =
+                              selectedCluster?.clusterKey == cluster.clusterKey;
+                          final pos = projection.project(
+                            cluster.latitude,
+                            cluster.longitude,
+                          );
+                          final left = pos.dx * _mapCanvasWidth;
+                          final top = pos.dy * _mapCanvasHeight;
+                          final hasMine = cluster.pins.any(
+                            (p) => appState.getOfferById(p.id)?.isMine ?? false,
+                          );
+
+                          return Positioned(
+                            left: left - (isSelected ? 28 : 22),
+                            top: top - (isSelected ? 28 : 22),
+                            child: _MapClusterPin(
+                              pinNumber: i + 1,
+                              clusterCount: cluster.count,
+                              hasMine: hasMine,
+                              selected: isSelected,
+                              onTap: () {
+                                setState(() {
+                                  _selectedClusterKey = cluster.clusterKey;
+                                  _selectedPinIndex = 0;
+                                });
+                                appState.focusOfferOnMap(cluster.pins.first.id);
+                              },
+                            ),
+                          );
+                        },
+                      ),
                   ],
                 ),
               ),
             ),
           ),
 
-          // Top overlay: search bar and filter chips
+          // Top overlay: center chip, shortcut to locations, privacy pill, unavailable banner
           Positioned(
             top: 0,
             left: 0,
@@ -304,65 +341,96 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
-                    Container(
-                      decoration: BoxDecoration(
-                        color: AppColors.surface,
-                        borderRadius:
-                            BorderRadius.circular(AppSpacing.radiusPill),
-                        border: Border.all(color: AppColors.border),
-                        boxShadow: AppColors.cardShadow,
-                      ),
-                      child: TextField(
-                        controller: _searchController,
-                        onChanged: (value) =>
-                            setState(() => _searchQuery = value),
-                        style: AppTheme.bodyStyle(
-                          fontSize: 14,
-                          color: AppColors.textPrimary,
-                        ),
-                        decoration: InputDecoration(
-                          hintText: 'Masukkan alamat atau nama tempat',
-                          fillColor: Colors.transparent,
-                          filled: false,
-                          border: InputBorder.none,
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
-                          prefixIcon: const Icon(
-                            Icons.search_rounded,
-                            color: AppColors.teal,
-                            size: 20,
-                          ),
-                          suffixIcon: _searchQuery.isNotEmpty
-                              ? IconButton(
-                                  tooltip: 'Hapus pencarian',
-                                  icon: const Icon(
-                                    Icons.close_rounded,
-                                    size: 18,
-                                    color: AppColors.textSecondary,
-                                  ),
-                                  onPressed: () {
-                                    _searchController.clear();
-                                    setState(() => _searchQuery = '');
-                                  },
-                                )
-                              : IconButton(
-                                  tooltip: 'Pusatkan peta',
-                                  icon: const Icon(
-                                    Icons.my_location_rounded,
-                                    size: 18,
-                                    color: AppColors.textSecondary,
-                                  ),
-                                  onPressed: () => _centerOnNormalizedPoint(
-                                    selectedOffer?.mapPosition ??
-                                        const Offset(0.50, 0.48),
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: AppSpacing.md,
+                              vertical: 10,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.surface,
+                              borderRadius:
+                                  BorderRadius.circular(AppSpacing.radiusPill),
+                              border: Border.all(color: AppColors.border),
+                              boxShadow: AppColors.cardShadow,
+                            ),
+                            child: Row(
+                              children: <Widget>[
+                                Container(
+                                  width: 10,
+                                  height: 10,
+                                  decoration: BoxDecoration(
+                                    color: AppColors.lime,
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: AppColors.tealDeep,
+                                      width: 1.5,
+                                    ),
                                   ),
                                 ),
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: AppSpacing.md,
-                            vertical: 12,
+                                const SizedBox(width: AppSpacing.sm),
+                                Expanded(
+                                  child: Text(
+                                    'Pusat: $centerLabel',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: AppTheme.bodyStyle(
+                                      fontSize: 13,
+                                      fontWeight: FontWeight.w600,
+                                      color: AppColors.textPrimary,
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
                           ),
                         ),
-                      ),
+                        const SizedBox(width: AppSpacing.sm),
+                        Material(
+                          color: AppColors.surface,
+                          shape: const CircleBorder(),
+                          elevation: 1,
+                          shadowColor: AppColors.shadow,
+                          child: IconButton(
+                            tooltip: 'Pusatkan ke lokasi bawaan',
+                            onPressed: () =>
+                                _centerOnNormalizedPoint(centerNormalized),
+                            icon: const Icon(
+                              Icons.my_location_rounded,
+                              size: 20,
+                              color: AppColors.teal,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: AppSpacing.xs),
+                        Material(
+                          color: AppColors.surface,
+                          shape: const CircleBorder(),
+                          elevation: 1,
+                          shadowColor: AppColors.shadow,
+                          child: IconButton(
+                            tooltip: 'Muat ulang pin',
+                            onPressed: _isRefreshing
+                                ? null
+                                : () => _refreshPins(appState),
+                            icon: _isRefreshing
+                                ? const SizedBox(
+                                    width: 18,
+                                    height: 18,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(
+                                    Icons.refresh_rounded,
+                                    size: 20,
+                                    color: AppColors.teal,
+                                  ),
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: AppSpacing.sm),
                     SingleChildScrollView(
@@ -370,11 +438,11 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
                       child: Row(
                         children: <Widget>[
                           _MapOverlayChip(
-                            icon: Icons.radar_rounded,
-                            label: 'Radius ${_formatRadius(_radiusMeters)}',
+                            icon: Icons.edit_location_alt_outlined,
+                            label: 'Atur lokasi bawaan',
                             backgroundColor: AppColors.surface,
-                            foregroundColor: AppColors.textPrimary,
-                            onTap: _showRadiusSheet,
+                            foregroundColor: AppColors.tealDeep,
+                            onTap: _openLocations,
                           ),
                           const SizedBox(width: AppSpacing.sm),
                           _MapOverlayChip(
@@ -387,20 +455,77 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
                         ],
                       ),
                     ),
+                    if (showUnavailableBanner) ...<Widget>[
+                      const SizedBox(height: AppSpacing.sm),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: AppSpacing.md,
+                          vertical: AppSpacing.sm,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppColors.warningBg,
+                          borderRadius:
+                              BorderRadius.circular(AppSpacing.radiusMd),
+                          border: Border.all(
+                            color: AppColors.warningFg.withValues(alpha: 0.35),
+                          ),
+                          boxShadow: AppColors.cardShadow,
+                        ),
+                        child: Row(
+                          children: <Widget>[
+                            const Icon(
+                              Icons.info_outline_rounded,
+                              size: 18,
+                              color: AppColors.warningFg,
+                            ),
+                            const SizedBox(width: AppSpacing.sm),
+                            Expanded(
+                              child: Text(
+                                'Penawaran tidak lagi tersedia di peta',
+                                style: AppTheme.bodyStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: AppColors.warningFg,
+                                ),
+                              ),
+                            ),
+                            IconButton(
+                              tooltip: 'Tutup pesan',
+                              padding: EdgeInsets.zero,
+                              constraints: const BoxConstraints(
+                                minWidth: 28,
+                                minHeight: 28,
+                              ),
+                              onPressed: () {
+                                setState(
+                                  () => _unavailableBannerDismissed = true,
+                                );
+                                appState.focusOfferOnMap(null);
+                              },
+                              icon: const Icon(
+                                Icons.close_rounded,
+                                size: 16,
+                                color: AppColors.warningFg,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
             ),
           ),
 
-          // Bottom floating offer preview card
+          // Bottom floating popup card for selected cluster
           Positioned(
             left: AppSpacing.lg,
             right: AppSpacing.lg,
             bottom: AppSpacing.lg,
             child: SafeArea(
               top: false,
-              child: selectedOffer == null
+              child: selectedCluster == null
                   ? EditorialCard(
                       child: Row(
                         children: <Widget>[
@@ -411,7 +536,7 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
                           const SizedBox(width: AppSpacing.md),
                           Expanded(
                             child: Text(
-                              'Tidak ada penawaran di area atau radius ini.',
+                              'Belum ada penawaran makanan aktif di peta saat ini.',
                               style: AppTheme.bodyStyle(
                                 fontSize: 13.5,
                                 color: AppColors.textSecondary,
@@ -419,23 +544,20 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
                             ),
                           ),
                           TextButton(
-                            onPressed: () {
-                              _searchController.clear();
-                              setState(() {
-                                _searchQuery = '';
-                                _radiusMeters = 5000;
-                              });
-                            },
-                            child: const Text('Reset'),
+                            onPressed: () => _refreshPins(appState),
+                            child: const Text('Muat ulang'),
                           ),
                         ],
                       ),
                     )
-                  : _SelectedOfferPreviewCard(
-                      offer: selectedOffer,
-                      onDetailPressed: () =>
-                          widget.callbacks.onOpenOfferDetail?.call(
-                        selectedOffer!,
+                  : _SelectedClusterPopupCard(
+                      cluster: selectedCluster,
+                      selectedPinIndex: _selectedPinIndex,
+                      onSelectPinIndex: (idx) =>
+                          setState(() => _selectedPinIndex = idx),
+                      onDetailPressed: () => _openPinDetail(
+                        appState,
+                        selectedCluster!.pins[_selectedPinIndex],
                       ),
                     ),
             ),
@@ -443,6 +565,63 @@ class _PetaBerbagiScreenState extends State<PetaBerbagiScreen> {
         ],
       ),
     );
+  }
+}
+
+class _MapProjection {
+  const _MapProjection({
+    required this.minLat,
+    required this.maxLat,
+    required this.minLon,
+    required this.maxLon,
+  });
+
+  static const double _defaultMinLat = -6.3820;
+  static const double _defaultMaxLat = -6.3540;
+  static const double _defaultMinLon = 106.8050;
+  static const double _defaultMaxLon = 106.8400;
+
+  final double minLat;
+  final double maxLat;
+  final double minLon;
+  final double maxLon;
+
+  factory _MapProjection.fromClusters({
+    required List<MapPinCluster> clusters,
+    required double centerLat,
+    required double centerLon,
+  }) {
+    var minLat = _defaultMinLat;
+    var maxLat = _defaultMaxLat;
+    var minLon = _defaultMinLon;
+    var maxLon = _defaultMaxLon;
+
+    void include(double lat, double lon) {
+      if (lat < minLat) minLat = lat - 0.004;
+      if (lat > maxLat) maxLat = lat + 0.004;
+      if (lon < minLon) minLon = lon - 0.004;
+      if (lon > maxLon) maxLon = lon + 0.004;
+    }
+
+    include(centerLat, centerLon);
+    for (final c in clusters) {
+      include(c.latitude, c.longitude);
+    }
+
+    return _MapProjection(
+      minLat: minLat,
+      maxLat: maxLat,
+      minLon: minLon,
+      maxLon: maxLon,
+    );
+  }
+
+  Offset project(double lat, double lon) {
+    final lonSpan = math.max(maxLon - minLon, 0.001);
+    final latSpan = math.max(maxLat - minLat, 0.001);
+    final nx = ((lon - minLon) / lonSpan).clamp(0.08, 0.92);
+    final ny = ((maxLat - lat) / latSpan).clamp(0.08, 0.92);
+    return Offset(nx, ny);
   }
 }
 
@@ -501,20 +680,24 @@ class _MapOverlayChip extends StatelessWidget {
   }
 }
 
-class _MapOfferPin extends StatelessWidget {
-  const _MapOfferPin({
-    required this.offer,
+class _MapClusterPin extends StatelessWidget {
+  const _MapClusterPin({
+    required this.pinNumber,
+    required this.clusterCount,
+    required this.hasMine,
     required this.selected,
     required this.onTap,
   });
 
-  final FoodOffer offer;
+  final int pinNumber;
+  final int clusterCount;
+  final bool hasMine;
   final bool selected;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
-    final size = selected ? 52.0 : 40.0;
+    final size = selected ? 56.0 : 44.0;
     final coreSize = selected ? 40.0 : 34.0;
 
     return GestureDetector(
@@ -522,169 +705,275 @@ class _MapOfferPin extends StatelessWidget {
       child: SizedBox(
         width: size,
         height: size,
-        child: Center(
-          child: AnimatedContainer(
-            duration: const Duration(milliseconds: 180),
-            width: selected ? 48 : 36,
-            height: selected ? 48 : 36,
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: selected
-                  ? AppColors.surface.withValues(alpha: 0.94)
-                  : Colors.transparent,
-              border: selected
-                  ? Border.all(color: AppColors.teal, width: 2.5)
-                  : null,
-              boxShadow: selected ? AppColors.cardShadow : null,
-            ),
-            child: Center(
-              child: Container(
-                width: coreSize,
-                height: coreSize,
-                decoration: BoxDecoration(
-                  color: offer.isMine ? AppColors.tealHero : AppColors.teal,
-                  shape: BoxShape.circle,
-                  border: Border.all(
-                    color: offer.isMine ? AppColors.lime : AppColors.surface,
-                    width: 2,
+        child: Stack(
+          clipBehavior: Clip.none,
+          alignment: Alignment.center,
+          children: <Widget>[
+            AnimatedContainer(
+              duration: const Duration(milliseconds: 180),
+              width: selected ? 48 : 36,
+              height: selected ? 48 : 36,
+              decoration: BoxDecoration(
+                shape: BoxShape.circle,
+                color: selected
+                    ? AppColors.surface.withValues(alpha: 0.94)
+                    : Colors.transparent,
+                border: selected
+                    ? Border.all(color: AppColors.teal, width: 2.5)
+                    : null,
+                boxShadow: selected ? AppColors.cardShadow : null,
+              ),
+              child: Center(
+                child: Container(
+                  width: coreSize,
+                  height: coreSize,
+                  decoration: BoxDecoration(
+                    color: hasMine ? AppColors.tealHero : AppColors.teal,
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: hasMine ? AppColors.lime : AppColors.surface,
+                      width: 2,
+                    ),
+                    boxShadow: AppColors.cardShadow,
                   ),
-                  boxShadow: AppColors.cardShadow,
-                ),
-                alignment: Alignment.center,
-                child: Text(
-                  '${offer.pinNumber}',
-                  style: AppTheme.bodyStyle(
-                    fontSize: selected ? 14 : 13,
-                    fontWeight: FontWeight.w700,
-                    color: AppColors.surface,
+                  alignment: Alignment.center,
+                  child: Text(
+                    '$pinNumber',
+                    style: AppTheme.bodyStyle(
+                      fontSize: selected ? 14 : 13,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.surface,
+                    ),
                   ),
                 ),
               ),
             ),
-          ),
+            if (clusterCount > 1)
+              Positioned(
+                right: 0,
+                top: 0,
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 5,
+                    vertical: 1,
+                  ),
+                  decoration: BoxDecoration(
+                    color: AppColors.lime,
+                    borderRadius: BorderRadius.circular(AppSpacing.radiusPill),
+                    border: Border.all(color: AppColors.tealDeep, width: 1.2),
+                  ),
+                  child: Text(
+                    '$clusterCount',
+                    style: AppTheme.bodyStyle(
+                      fontSize: 10,
+                      fontWeight: FontWeight.w800,
+                      color: AppColors.tealDeep,
+                    ),
+                  ),
+                ),
+              ),
+          ],
         ),
       ),
     );
   }
 }
 
-class _SelectedOfferPreviewCard extends StatelessWidget {
-  const _SelectedOfferPreviewCard({
-    required this.offer,
+class _SelectedClusterPopupCard extends StatelessWidget {
+  const _SelectedClusterPopupCard({
+    required this.cluster,
+    required this.selectedPinIndex,
+    required this.onSelectPinIndex,
     required this.onDetailPressed,
   });
 
-  final FoodOffer offer;
+  final MapPinCluster cluster;
+  final int selectedPinIndex;
+  final ValueChanged<int> onSelectPinIndex;
   final VoidCallback onDetailPressed;
 
   @override
   Widget build(BuildContext context) {
-    final distanceText = offer.isMine
-        ? '0 m (lokasi saya)'
-        : '${offer.distanceLabel} dari lokasi Anda';
+    final safeIndex = selectedPinIndex.clamp(0, cluster.pins.length - 1);
+    final pin = cluster.pins[safeIndex];
+    final hasPhoto =
+        FoodArtwork.enableNetworkImages && pin.normalizedPhotoUrl != null;
+    final locationText = pin.distanceKm != null
+        ? '${pin.areaName} · ${pin.distanceLabel}'
+        : pin.areaName;
 
     return EditorialCard(
-      highlighted: offer.isMine,
       padding: const EdgeInsets.all(AppSpacing.md),
-      child: Row(
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: <Widget>[
-          ClipRRect(
-            borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
-            child: SizedBox(
-              width: 82,
-              height: 92,
-              child: FittedBox(
-                fit: BoxFit.cover,
+          if (cluster.count > 1) ...<Widget>[
+            Row(
+              children: <Widget>[
+                Expanded(
+                  child: Text(
+                    '${safeIndex + 1} dari ${cluster.count} penawaran di area ini',
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: AppTheme.bodyStyle(
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      color: AppColors.tealDark,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Penawaran sebelumnya',
+                  onPressed: safeIndex > 0
+                      ? () => onSelectPinIndex(safeIndex - 1)
+                      : null,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  icon: const Icon(Icons.chevron_left_rounded, size: 20),
+                ),
+                IconButton(
+                  tooltip: 'Penawaran berikutnya',
+                  onPressed: safeIndex < cluster.count - 1
+                      ? () => onSelectPinIndex(safeIndex + 1)
+                      : null,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(
+                    minWidth: 28,
+                    minHeight: 28,
+                  ),
+                  icon: const Icon(Icons.chevron_right_rounded, size: 20),
+                ),
+              ],
+            ),
+            const SizedBox(height: AppSpacing.xs),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: <Widget>[
+                  for (var i = 0; i < cluster.pins.length; i++)
+                    Padding(
+                      padding: const EdgeInsets.only(right: AppSpacing.xs),
+                      child: ChoiceChip(
+                        label: Text(
+                          cluster.pins[i].title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        selected: i == safeIndex,
+                        showCheckmark: false,
+                        visualDensity: VisualDensity.compact,
+                        selectedColor: AppColors.tealTint,
+                        onSelected: (_) => onSelectPinIndex(i),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+            const SizedBox(height: AppSpacing.sm),
+          ],
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              ClipRRect(
+                borderRadius: BorderRadius.circular(AppSpacing.radiusMd),
                 child: SizedBox(
-                  width: 150,
-                  height: 150,
-                  child: FoodArtwork(
-                    category: offer.category,
-                    height: 150,
+                  width: 82,
+                  height: 92,
+                  child: FittedBox(
+                    fit: BoxFit.cover,
+                    child: SizedBox(
+                      width: 150,
+                      height: 150,
+                      child: FoodArtwork(
+                        category: pin.foodCategory,
+                        photoUrl: pin.normalizedPhotoUrl,
+                        height: 150,
+                      ),
+                    ),
                   ),
                 ),
               ),
-            ),
-          ),
-          const SizedBox(width: AppSpacing.md),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: <Widget>[
-                Wrap(
-                  spacing: AppSpacing.xs,
-                  runSpacing: AppSpacing.xs,
-                  crossAxisAlignment: WrapCrossAlignment.center,
+              const SizedBox(width: AppSpacing.md),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
                   children: <Widget>[
-                    StatusBadge(
-                      label: 'Pin #${offer.pinNumber}',
-                      variant: offer.isMine
-                          ? StatusBadgeVariant.owner
-                          : StatusBadgeVariant.info,
-                      compact: true,
+                    Wrap(
+                      spacing: AppSpacing.xs,
+                      runSpacing: AppSpacing.xs,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: <Widget>[
+                        StatusBadge(
+                          label: pin.foodCategory.label,
+                          variant: StatusBadgeVariant.info,
+                          icon: pin.foodCategory.icon,
+                          compact: true,
+                        ),
+                        if (!hasPhoto)
+                          const StatusBadge(
+                            label: 'Foto tidak tersedia',
+                            variant: StatusBadgeVariant.neutral,
+                            compact: true,
+                          ),
+                      ],
                     ),
+                    const SizedBox(height: AppSpacing.xs),
                     Text(
-                      offer.deadlineLabel,
-                      style: AppTheme.bodyStyle(
-                        fontSize: 11.5,
+                      pin.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.editorialStyle(
+                        fontSize: 17,
                         fontWeight: FontWeight.w600,
+                        height: 1.25,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      locationText,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.bodyStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        color: AppColors.teal,
+                      ),
+                    ),
+                    const SizedBox(height: AppSpacing.xs),
+                    Text(
+                      pin.description,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: AppTheme.bodyStyle(
+                        fontSize: 12.5,
                         color: AppColors.textSecondary,
+                        height: 1.4,
+                      ),
+                    ),
+                    const SizedBox(height: AppSpacing.sm),
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: FilledButton(
+                        onPressed: onDetailPressed,
+                        style: FilledButton.styleFrom(
+                          minimumSize: const Size(0, 36),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: AppSpacing.lg,
+                            vertical: 8,
+                          ),
+                        ),
+                        child: const Text('Detail'),
                       ),
                     ),
                   ],
                 ),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  offer.title,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppTheme.editorialStyle(
-                    fontSize: 17,
-                    fontWeight: FontWeight.w600,
-                    height: 1.25,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  distanceText,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppTheme.bodyStyle(
-                    fontSize: 12,
-                    fontWeight: FontWeight.w600,
-                    color: AppColors.teal,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.xs),
-                Text(
-                  offer.description,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: AppTheme.bodyStyle(
-                    fontSize: 12.5,
-                    color: AppColors.textSecondary,
-                    height: 1.4,
-                  ),
-                ),
-                const SizedBox(height: AppSpacing.sm),
-                Align(
-                  alignment: Alignment.centerRight,
-                  child: FilledButton(
-                    onPressed: onDetailPressed,
-                    style: FilledButton.styleFrom(
-                      minimumSize: const Size(0, 36),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: AppSpacing.lg,
-                        vertical: 8,
-                      ),
-                    ),
-                    child: const Text('Detail'),
-                  ),
-                ),
-              ],
-            ),
+              ),
+            ],
           ),
         ],
       ),
@@ -693,9 +982,9 @@ class _SelectedOfferPreviewCard extends StatelessWidget {
 }
 
 class _DepokNeighborhoodMapPainter extends CustomPainter {
-  const _DepokNeighborhoodMapPainter({required this.radiusMeters});
+  const _DepokNeighborhoodMapPainter({required this.centerNormalized});
 
-  final int radiusMeters;
+  final Offset centerNormalized;
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -836,20 +1125,17 @@ class _DepokNeighborhoodMapPainter extends CustomPainter {
     ];
 
     final majorRoads = <List<Offset>>[
-      // Jl. Margonda Raya (east corridor)
       <Offset>[
         Offset(size.width * 0.78, size.height * 0.04),
         Offset(size.width * 0.75, size.height * 0.42),
         Offset(size.width * 0.80, size.height * 0.94),
       ],
-      // Jl. Kukusan Raya -> Beji
       <Offset>[
         Offset(size.width * 0.04, size.height * 0.74),
         Offset(size.width * 0.36, size.height * 0.68),
         Offset(size.width * 0.52, size.height * 0.46),
         Offset(size.width * 0.76, size.height * 0.38),
       ],
-      // Jl. Nusantara / Beji Utara
       <Offset>[
         Offset(size.width * 0.08, size.height * 0.20),
         Offset(size.width * 0.52, size.height * 0.22),
@@ -888,24 +1174,23 @@ class _DepokNeighborhoodMapPainter extends CustomPainter {
     drawRoadPolylines(secondaryRoads, 9, 6);
     drawRoadPolylines(majorRoads, 14, 10);
 
-    // 6. KRL Pondok Cina – UI railway line
+    // 6. KRL Pondok Cina - UI railway line
     final railPaint = Paint()
       ..color = AppColors.textSecondary.withValues(alpha: 0.35)
       ..style = PaintingStyle.stroke
       ..strokeWidth = 2;
-    final railStart = Offset(size.width * 0.72, size.height * 0.04);
-    final railEnd = Offset(size.width * 0.70, size.height * 0.94);
-    canvas.drawLine(railStart, railEnd, railPaint);
+    canvas.drawLine(
+      Offset(size.width * 0.72, size.height * 0.04),
+      Offset(size.width * 0.70, size.height * 0.94),
+      railPaint,
+    );
 
-    // 7. Radius ring centered on user's general area (0.50, 0.48)
-    final radiusFraction = switch (radiusMeters) {
-      <= 500 => 0.11,
-      <= 1000 => 0.19,
-      <= 2000 => 0.28,
-      _ => 0.40,
-    };
-    final center = Offset(size.width * 0.50, size.height * 0.48);
-    final ringRadius = size.width * radiusFraction;
+    // 7. Gentle vicinity ring centered on user's defaultLocation (or Area Depok)
+    final center = Offset(
+      centerNormalized.dx * size.width,
+      centerNormalized.dy * size.height,
+    );
+    final ringRadius = size.width * 0.24;
 
     canvas.drawCircle(
       center,
@@ -916,7 +1201,7 @@ class _DepokNeighborhoodMapPainter extends CustomPainter {
       center,
       ringRadius,
       Paint()
-        ..color = AppColors.teal.withValues(alpha: 0.28)
+        ..color = AppColors.teal.withValues(alpha: 0.26)
         ..style = PaintingStyle.stroke
         ..strokeWidth = 1.5,
     );
@@ -996,6 +1281,6 @@ class _DepokNeighborhoodMapPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant _DepokNeighborhoodMapPainter oldDelegate) {
-    return oldDelegate.radiusMeters != radiusMeters;
+    return oldDelegate.centerNormalized != centerNormalized;
   }
 }

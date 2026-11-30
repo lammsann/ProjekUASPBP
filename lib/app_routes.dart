@@ -13,13 +13,16 @@ abstract final class AppRoutes {
   static const String inventory = '/inventory';
   static const String addFood = '/food/add';
   static const String editFood = '/food/edit';
+  static const String foodDetail = '/food/detail';
   static const String sharing = '/sharing';
   static const String createOffer = '/offers/create';
   static const String offerDetail = '/offers/detail';
   static const String map = '/map';
+  static const String locations = '/locations';
   static const String notifications = '/notifications';
   static const String profile = '/profile';
   static const String editProfile = '/profile/edit';
+  static const String serverSettings = '/settings/server';
 }
 
 typedef FoodItemCallback = void Function(FoodItem food);
@@ -30,14 +33,18 @@ typedef OfferIdCallback = void Function(String offerId);
 class TitikRouteCallbacks {
   const TitikRouteCallbacks({
     this.onOpenAddFood,
+    this.onOpenFoodDetail,
     this.onEditFood,
     this.onShareFood,
     this.onOpenCreateOffer,
     this.onOpenOfferDetail,
     this.onOpenMapForOffer,
+    this.onOpenLocations,
     this.onOpenNotifications,
     this.onOpenProfile,
     this.onOpenEditProfile,
+    this.onOpenServerSettings,
+    this.onDeleteAccountDone,
     this.onOpenOnboarding,
     this.onOpenLogin,
     this.onOpenRegister,
@@ -45,14 +52,18 @@ class TitikRouteCallbacks {
   });
 
   final VoidCallback? onOpenAddFood;
+  final FoodItemCallback? onOpenFoodDetail;
   final FoodItemCallback? onEditFood;
   final FoodItemCallback? onShareFood;
   final VoidCallback? onOpenCreateOffer;
   final FoodOfferCallback? onOpenOfferDetail;
   final OfferIdCallback? onOpenMapForOffer;
+  final VoidCallback? onOpenLocations;
   final VoidCallback? onOpenNotifications;
   final VoidCallback? onOpenProfile;
   final VoidCallback? onOpenEditProfile;
+  final VoidCallback? onOpenServerSettings;
+  final VoidCallback? onDeleteAccountDone;
   final VoidCallback? onOpenOnboarding;
   final VoidCallback? onOpenLogin;
   final VoidCallback? onOpenRegister;
